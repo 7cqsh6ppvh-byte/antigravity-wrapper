@@ -302,6 +302,11 @@ export class TurnRunner {
           // rethrown below only once every account agrees (spec D10, §6.2).
           if (isDefinitive(error.kind)) {
             definitiveError ??= error;
+            // Only model/license refusals reflect per-account entitlement; payload rejections
+            // (`client_error`) must never exclude the account from future requests.
+            if (error.kind === "model_not_found" || error.kind === "license") {
+              this.deps.accounts.denyModel?.(candidate.id, wire.runtimeModel);
+            }
             this.logger.warn(
               { accountId: candidate.id, kind: error.kind, status: error.status, definitive: true },
               "account failure",

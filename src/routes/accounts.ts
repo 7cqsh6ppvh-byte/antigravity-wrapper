@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { getClientCredentials } from "../config/index.js";
+import { removeAccountCatalog } from "../config/models.js";
 import { t } from "../i18n/index.js";
 import { AccountService } from "../lib/accounts/service.js";
 import { probeAccount } from "../lib/accounts/probe.js";
@@ -409,6 +410,7 @@ export async function accountsRoutes(app: FastifyInstance, deps: RouteDeps = {})
   app.delete<{ Params: { id: string } }>("/admin/accounts/:id", async (request, reply) => {
     if (!store.getAccount(request.params.id)) return notFound(reply);
     store.removeAccount(request.params.id);
+    removeAccountCatalog(request.params.id);
     reply.status(200).send({ removed: request.params.id });
   });
 
@@ -440,6 +442,7 @@ export async function accountsRoutes(app: FastifyInstance, deps: RouteDeps = {})
         // disabled account makes no request, so it cannot have gained the block while
         // parked. Leaving it disabled reported "liberada" while routing nothing to it.
         store.setEnabled(account.id, true);
+        service.clearDeniedModels(account.id);
       } else if (probe.kind !== null) {
         service.applyFailure(
           account.id,
@@ -470,7 +473,9 @@ export async function accountsRoutes(app: FastifyInstance, deps: RouteDeps = {})
       return;
     }
     try {
-      await resolveService().refreshQuota(request.params.id);
+      const service = resolveService();
+      service.clearDeniedModels(request.params.id);
+      await service.refreshQuota(request.params.id);
       reply.status(200).send({ account: view(store.getAccount(request.params.id)) });
     } catch (error) {
       const mapped = toOpenAIErrorBody(error, 502);
