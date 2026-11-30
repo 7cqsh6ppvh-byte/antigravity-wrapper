@@ -79,8 +79,9 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
   }'
 ```
 
-With an empty pool it answers `503` and names the reason — that is the expected state
-before you register an account, not a misconfiguration.
+With an empty pool it answers `404` (`model_not_found`) because no active account has
+populated the model catalog yet — that is the expected state before you register an
+account, not a misconfiguration.
 
 > **`Authorization: Bearer <API_KEY>` is required on every route**, including `/health`
 > and `/admin`. There is no unauthenticated surface, which is why the container's own
@@ -1205,10 +1206,10 @@ Account selection happens **before** the stream starts, as a pure function over 
 of the pool. Eligibility and priority are orthogonal to the ranking strategy:
 
 1. **Filter** — keep only accounts that have a `projectId`, are `enabled`, are not
-   `invalid`, have positive or expired-zero quota for the requested family, are not waiting
-   on an active cooldown for `*` or the requested model family (see below), and are not
-   `"denied"` for the resolved `runtimeModel` (absent from a discovered catalog or excluded by
-   a runtime `404` / `403 license` rejection).
+   `invalid`, have positive, unknown, or expired-zero quota for the requested family, are not
+   waiting on an active cooldown for `*` or the requested model family (see below), and are
+   not `"denied"` for the resolved `runtimeModel` (absent from a discovered catalog or
+   excluded by a runtime `404` / `403 license` rejection).
 2. **Partition by catalog confirmation** — confirmed accounts (whose catalog includes the
    resolved `runtimeModel`) always precede unrefreshed accounts (`unknown`, whose catalog has
    not been read yet) before `priority` or any ranking strategy runs.
