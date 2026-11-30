@@ -837,3 +837,332 @@ describe("failover when the token refresh fails", () => {
     expect(store.getAccount("a1")?.status).toBe("invalid");
   });
 });
+
+describe("per-account model access and scoped poolSummary", () => {
+  const NOW = 2_000_000_000_000;
+
+  function seedReady(id: string, priority = 0) {
+    const acc = store.upsertAccount({
+      id,
+      email: `${id}@x.com`,
+      refreshToken: `r-${id}`,
+      accessToken: `a-${id}`,
+      accessExpiresAt: NOW + 3_600_000,
+      projectId: "p",
+    });
+    if (priority !== 0) store.setPriority(id, priority);
+    return acc;
+  }
+
+  function catalogResponse(modelIds: readonly string[]) {
+    const models: Record<string, { displayName: string }> = {};
+    for (const id of modelIds) {
+      models[id] = { displayName: id };
+    }
+    return new Response(JSON.stringify({ models }));
+  }
+
+  function serviceFetch(byAccount: Record<string, readonly string[]>): typeof fetch {
+    return vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      const accountId = auth.replace(/^Bearer a-/, "");
+      if (url.includes("fetchAvailableModels")) {
+        return catalogResponse(byAccount[accountId] ?? []);
+      }
+      if (url.includes("loadCodeAssist")) {
+        return new Response(
+          JSON.stringify({
+            cloudaicompanionProject: "p",
+            paidTier: { id: "g1-pro-tier", name: "Google AI Pro" },
+          }),
+        );
+      }
+      return new Response(JSON.stringify({ groups: [] }));
+    }) as unknown as typeof fetch;
+  }
+
+  it("refreshQuota registers catalogs per account so an unentitled majority never shadows an entitled low-priority account", async () => {
+    seedReady("a1");
+    seedReady("a2");
+    seedReady("a3");
+    seedReady("a4");
+    seedReady("a5", -1);
+    const fetchImpl = serviceFetch({
+      a1: ["gemini-4-hydrogen-medium"],
+      a2: ["gemini-4-hydrogen-medium"],
+      a3: ["gemini-4-hydrogen-medium"],
+      a4: ["gemini-4-hydrogen-medium"],
+      a5: ["gemini-4-neon-medium", "gemini-4-hydrogen-medium"],
+    });
+    const svc = new AccountService({ store, env: ENV, fetchImpl, now: () => NOW });
+
+    for (const id of ["a1", "a2", "a3", "a4", "a5"]) {
+      await svc.refreshQuota(id);
+    }
+
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+    expect(svc.getModelAccess("a5", "gemini-4-neon-medium")).toBe("confirmed");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toEqual(["a5"]);
+
+    const hydrogenIds = (await svc.orderFor("gemini-4-hydrogen-medium")).map((a) => a.id);
+    expect(hydrogenIds).toHaveLength(5);
+    expect(hydrogenIds.slice(0, 4).sort()).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(hydrogenIds[4]).toBe("a5");
+  });
+
+  it("onboard registers catalogs per account across the same 5-account pool", async () => {
+    seedReady("a1");
+    seedReady("a2");
+    seedReady("a3");
+    seedReady("a4");
+    store.upsertAccount({
+      id: "a5",
+      email: "a5@x.com",
+      refreshToken: "r-a5",
+      accessToken: "a-a5",
+      accessExpiresAt: NOW + 3_600_000,
+      projectId: null,
+    });
+    store.setPriority("a5", -1);
+    const fetchImpl = serviceFetch({
+      a1: ["gemini-4-hydrogen-medium"],
+      a2: ["gemini-4-hydrogen-medium"],
+      a3: ["gemini-4-hydrogen-medium"],
+      a4: ["gemini-4-hydrogen-medium"],
+      a5: ["gemini-4-neon-medium", "gemini-4-hydrogen-medium"],
+    });
+    const svc = new AccountService({ store, env: ENV, fetchImpl, now: () => NOW });
+
+    for (const id of ["a1", "a2", "a3", "a4"]) {
+      await svc.refreshQuota(id);
+    }
+    const outcome = await svc.onboard("a5");
+    expect(outcome).toMatchObject({ status: "active", projectId: "p" });
+
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+    expect(svc.getModelAccess("a5", "gemini-4-neon-medium")).toBe("confirmed");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toEqual(["a5"]);
+
+    const hydrogenIds = (await svc.orderFor("gemini-4-hydrogen-medium")).map((a) => a.id);
+    expect(hydrogenIds).toHaveLength(5);
+    expect(hydrogenIds.slice(0, 4).sort()).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(hydrogenIds[4]).toBe("a5");
+  });
+
+  it("denyModel excludes for MODELS_TTL_MS, survives refreshQuota, and is cleared by active onboard or clearDeniedModels", async () => {
+    let now = NOW;
+    seedReady("a1");
+    seedReady("a2");
+    const fetchImpl = serviceFetch({
+      a1: ["gemini-4-neon-medium", "gemini-4-hydrogen-medium"],
+      a2: ["gemini-4-neon-medium"],
+    });
+    const svc = new AccountService({
+      store,
+      env: { ...ENV, MODELS_TTL_MS: "60000" },
+      fetchImpl,
+      now: () => now,
+    });
+
+    await svc.refreshQuota("a1");
+    await svc.refreshQuota("a2");
+
+    svc.denyModel("a1", "gemini-4-neon-medium");
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+    expect(svc.getModelAccess("a1", "gemini-4-hydrogen-medium")).toBe("confirmed");
+    expect(svc.getModelAccess("a2", "gemini-4-neon-medium")).toBe("confirmed");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toEqual(["a2"]);
+
+    // Automatic refreshQuota re-reads the catalog but must NOT clear runtime denials.
+    now = NOW + 30_000;
+    await svc.refreshQuota("a1");
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toEqual(["a2"]);
+
+    // Once MODELS_TTL_MS elapses, the denial expires and catalog confirmation returns.
+    now = NOW + 60_000;
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("confirmed");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toHaveLength(2);
+
+    // Explicit clearDeniedModels clears the denial immediately.
+    svc.denyModel("a1", "gemini-4-neon-medium");
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+    svc.clearDeniedModels("a1");
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("confirmed");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toContain("a1");
+
+    // Non-active onboard leaves denials intact; active onboard clears them.
+    svc.denyModel("a1", "gemini-4-neon-medium");
+    const validationSvc = new AccountService({
+      store,
+      env: { ...ENV, MODELS_TTL_MS: "60000" },
+      fetchImpl: vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            ineligibleTiers: [
+              { reasonCode: "VALIDATION_REQUIRED", validationUrl: "https://accounts.google.com/x" },
+            ],
+          }),
+        ),
+      ) as unknown as typeof fetch,
+      now: () => now,
+    });
+    expect(await validationSvc.onboard("a1")).toMatchObject({ status: "validation_required" });
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+
+    expect(await svc.onboard("a1")).toMatchObject({ status: "active", projectId: "p" });
+    expect(svc.getModelAccess("a1", "gemini-4-neon-medium")).toBe("confirmed");
+    expect((await svc.orderFor("gemini-4-neon-medium")).map((a) => a.id)).toContain("a1");
+  });
+
+  it("poolSummary(runtimeModel) ignores cooldowns on unentitled accounts or other families while poolSummary() stays global", async () => {
+    seedReady("a1");
+    seedReady("a2");
+    seedReady("a3");
+    const fetchImpl = serviceFetch({
+      a1: ["gemini-4-hydrogen-medium", "claude-opus-4-6-thinking"],
+      a2: ["gemini-4-neon-medium", "claude-opus-4-6-thinking"],
+      a3: ["gemini-4-neon-medium"],
+    });
+    const svc = new AccountService({ store, env: ENV, fetchImpl, now: () => NOW });
+    await svc.refreshQuota("a1");
+    await svc.refreshQuota("a2");
+    await svc.refreshQuota("a3");
+
+    // a1 is cooling 10s on gemini- but lacks neon; a2 is cooling 5s on 3p-; a3 is cooling 60s on gemini-.
+    svc.applyFailure(
+      "a1",
+      new UpstreamError("transient_rate_limit", 429, "slow", 10_000),
+      "gemini-4-hydrogen-medium",
+    );
+    svc.applyFailure(
+      "a2",
+      new UpstreamError("transient_rate_limit", 429, "slow", 5_000),
+      "claude-opus-4-6-thinking",
+    );
+    svc.applyFailure(
+      "a3",
+      new UpstreamError("quota", 429, "wall", 60_000),
+      "gemini-4-neon-medium",
+    );
+
+    expect(svc.poolSummary("gemini-4-neon-medium")).toEqual({
+      enabled: 2,
+      cooling: 1,
+      soonestCooldownUntil: NOW + 60_000,
+    });
+
+    // Global zero-arg poolSummary() keeps exact pre-existing behavior across all accounts/families.
+    expect(svc.poolSummary()).toEqual({
+      enabled: 3,
+      cooling: 3,
+      soonestCooldownUntil: NOW + 5_000,
+    });
+  });
+
+  it("poolSummary(runtimeModel) includes future zero-quota resetAt on capable accounts and excludes expired, runtime-denied, invalid, disabled, or pending accounts", async () => {
+    seedReady("a1");
+    seedReady("a2");
+    seedReady("a3");
+    seedReady("a4");
+    seedReady("a5");
+    store.upsertAccount({
+      id: "a6",
+      email: "a6@x.com",
+      refreshToken: "r-a6",
+      accessToken: "a-a6",
+      accessExpiresAt: NOW + 3_600_000,
+      projectId: null,
+    });
+
+    const fetchImpl = serviceFetch({
+      a1: ["gemini-4-neon-medium"],
+      a2: ["gemini-4-neon-medium"],
+      a3: ["gemini-4-neon-medium"],
+    });
+    const svc = new AccountService({
+      store,
+      env: { ...ENV, MODELS_TTL_MS: "60000" },
+      fetchImpl,
+      now: () => NOW,
+    });
+    await svc.refreshQuota("a1");
+    await svc.refreshQuota("a2");
+    await svc.refreshQuota("a3");
+
+    // a1: zero-fraction gemini bucket resetting 25s from now (no cooldown row).
+    store.replaceQuota("a1", [
+      {
+        bucketId: "gemini-5h",
+        window: "5h",
+        displayName: null,
+        groupName: "Gemini Models",
+        groupDescription: null,
+        bucketDescription: null,
+        remainingFraction: 0,
+        resetAt: NOW + 25_000,
+        fetchedAt: NOW,
+      },
+    ]);
+    // a2: active gemini- cooldown of 40s.
+    svc.applyFailure(
+      "a2",
+      new UpstreamError("quota", 429, "wall", 40_000),
+      "gemini-4-neon-medium",
+    );
+    // a3: expired zero-fraction bucket (not cooling).
+    store.replaceQuota("a3", [
+      {
+        bucketId: "gemini-5h",
+        window: "5h",
+        displayName: null,
+        groupName: "Gemini Models",
+        groupDescription: null,
+        bucketDescription: null,
+        remainingFraction: 0,
+        resetAt: NOW - 1_000,
+        fetchedAt: NOW - 5_000,
+      },
+    ]);
+    // a4 (invalid), a5 (disabled), a6 (pending): all have 5s waits that must be ignored.
+    store.replaceQuota("a4", [
+      {
+        bucketId: "gemini-5h",
+        window: "5h",
+        displayName: null,
+        groupName: "Gemini Models",
+        groupDescription: null,
+        bucketDescription: null,
+        remainingFraction: 0,
+        resetAt: NOW + 5_000,
+        fetchedAt: NOW,
+      },
+    ]);
+    store.setStatus("a4", "invalid", { statusKind: "auth", lastError: "dead" });
+    svc.applyFailure("a5", new UpstreamError("quota", 429, "wall", 5_000), "gemini-4-neon-medium");
+    store.setEnabled("a5", false);
+    svc.applyFailure("a6", new UpstreamError("quota", 429, "wall", 5_000));
+
+    expect(svc.poolSummary("gemini-4-neon-medium")).toEqual({
+      enabled: 3,
+      cooling: 2,
+      soonestCooldownUntil: NOW + 25_000,
+    });
+
+    // Runtime denial removes a1 from capable accounts, ignoring its 25s reset.
+    svc.denyModel("a1", "gemini-4-neon-medium");
+    expect(svc.poolSummary("gemini-4-neon-medium")).toEqual({
+      enabled: 2,
+      cooling: 1,
+      soonestCooldownUntil: NOW + 40_000,
+    });
+
+    // Account-wide (*) cooldown on entitled account a3 is included.
+    svc.applyFailure("a3", new UpstreamError("quota", 429, "wall", 12_000));
+    expect(svc.poolSummary("gemini-4-neon-medium")).toEqual({
+      enabled: 2,
+      cooling: 2,
+      soonestCooldownUntil: NOW + 12_000,
+    });
+  });
+});
