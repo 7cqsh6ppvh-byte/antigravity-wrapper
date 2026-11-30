@@ -289,6 +289,23 @@ export function clearDeniedModels(accountId: string): void {
 }
 
 /**
+ * Checks whether `(accountId, runtimeModel)` has an active runtime denial at `now`,
+ * lazily pruning expired entries (`expiresAt <= now`).
+ */
+function isRuntimeDenied(accountId: string, runtimeModel: string, now: number): boolean {
+  const accountDenials = deniedModels.get(accountId);
+  if (!accountDenials) return false;
+  const expiresAt = accountDenials.get(runtimeModel);
+  if (expiresAt === undefined) return false;
+  if (expiresAt > now) return true;
+  accountDenials.delete(runtimeModel);
+  if (accountDenials.size === 0) {
+    deniedModels.delete(accountId);
+  }
+  return false;
+}
+
+/**
  * Checks whether `accountId` can serve `runtimeModel` at timestamp `now`.
  * Active denials override catalog confirmation and expired denials (`expiresAt <= now`)
  * are pruned lazily to restore the underlying catalog access state.
@@ -298,17 +315,7 @@ export function getModelAccess(
   runtimeModel: string,
   now: number = Date.now(),
 ): ModelAccess {
-  const accountDenials = deniedModels.get(accountId);
-  if (accountDenials) {
-    const expiresAt = accountDenials.get(runtimeModel);
-    if (expiresAt !== undefined) {
-      if (expiresAt > now) return "denied";
-      accountDenials.delete(runtimeModel);
-      if (accountDenials.size === 0) {
-        deniedModels.delete(accountId);
-      }
-    }
-  }
+  if (isRuntimeDenied(accountId, runtimeModel, now)) return "denied";
 
   const entries = accountCatalogs.get(accountId);
   if (entries === undefined) return "unknown";
@@ -341,11 +348,15 @@ export function getPublicModels(
   if (activeAccountIds.size === 0) return models;
 
   const ids = [...activeAccountIds];
-  return models.filter(
-    (model) =>
-      !model.variants.every((variant) =>
-        ids.every((id) => getModelAccess(id, variant.runtimeId, now) === "denied"),
-      ),
+  return models.filter((model) =>
+    model.variants.some((variant) => {
+      const isUnscoped = unscopedSeenRuntimeIds.has(variant.runtimeId);
+      return ids.some((id) =>
+        isUnscoped
+          ? !isRuntimeDenied(id, variant.runtimeId, now)
+          : getModelAccess(id, variant.runtimeId, now) !== "denied",
+      );
+    }),
   );
 }
 

@@ -423,15 +423,8 @@ describe("per-account catalog and runtime denials", () => {
   });
 
   it("unions only activeAccountIds when provided, or all accounts plus unscoped entries when omitted", () => {
-    applyCatalog([makeEntry("gemini-2.5-pro", { displayName: "Gemini 2.5 Pro" })]);
     applyAccountCatalog("acc-1", [makeEntry("gemini-3.8-flash-high", { displayName: "Gemini 3.8 Flash (High)" })]);
     applyAccountCatalog("acc-2", [makeEntry("claude-opus-4-6-thinking", { displayName: "Claude Opus 4.6 (Thinking)" })]);
-
-    expect(getPublicModels().map((m) => m.id).sort()).toEqual([
-      "claude-opus-4-6",
-      "gemini-2.5-pro",
-      "gemini-3.8-flash",
-    ]);
 
     expect(getPublicModels(new Set(["acc-1", "acc-2"])).map((m) => m.id).sort()).toEqual([
       "claude-opus-4-6",
@@ -440,6 +433,15 @@ describe("per-account catalog and runtime denials", () => {
 
     // Disabling acc-2 drops its exclusive model.
     expect(getPublicModels(new Set(["acc-1"])).map((m) => m.id)).toEqual(["gemini-3.8-flash"]);
+
+    // Adding an unscoped catalog accumulates with per-account catalogs when omitted or when an account is active.
+    applyCatalog([makeEntry("gemini-2.5-pro", { displayName: "Gemini 2.5 Pro" })]);
+
+    expect(getPublicModels().map((m) => m.id).sort()).toEqual([
+      "claude-opus-4-6",
+      "gemini-2.5-pro",
+      "gemini-3.8-flash",
+    ]);
 
     // An unrefreshed active account keeps unscoped models advertised because its access is "unknown".
     expect(getPublicModels(new Set(["acc-1", "acc-unknown"])).map((m) => m.id).sort()).toEqual([
@@ -451,6 +453,24 @@ describe("per-account catalog and runtime denials", () => {
     removeAccountCatalog("acc-2");
     expect(getPublicModels().map((m) => m.id).sort()).toEqual([
       "gemini-2.5-pro",
+      "gemini-3.8-flash",
+    ]);
+  });
+
+  it("keeps unscoped applyCatalog models visible alongside per-account catalogs unless explicitly runtime-denied", () => {
+    applyCatalog([makeEntry("gemini-3.8-flash-low", { displayName: "Gemini 3.8 Flash (Low)" })]);
+    applyAccountCatalog("a1", [makeEntry("gemini-3.6-flash-low", { displayName: "Gemini 3.6 Flash (Low)" })]);
+
+    expect(getPublicModels(new Set(["a1"]), 1000).map((m) => m.id).sort()).toEqual([
+      "gemini-3.6-flash",
+      "gemini-3.8-flash",
+    ]);
+
+    // Explicit runtime denial on a1 hides the unscoped model until expiry.
+    denyModel("a1", "gemini-3.8-flash-low", 2000);
+    expect(getPublicModels(new Set(["a1"]), 1000).map((m) => m.id)).toEqual(["gemini-3.6-flash"]);
+    expect(getPublicModels(new Set(["a1"]), 2000).map((m) => m.id).sort()).toEqual([
+      "gemini-3.6-flash",
       "gemini-3.8-flash",
     ]);
   });

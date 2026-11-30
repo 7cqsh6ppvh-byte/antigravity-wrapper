@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyAccountCatalog, resetRegistryForTests } from "../src/config/models.js";
 import { buildServer } from "../src/server.js";
 import { AccountStore } from "../src/lib/accounts/store.js";
 import { TOS_VIOLATION_BODY } from "./fixtures/tos.js";
@@ -24,6 +25,7 @@ describe("POST /v1/images/generations", () => {
 
   afterEach(() => {
     store.close();
+    resetRegistryForTests();
   });
 
   it("rejects request without prompt with 400", async () => {
@@ -339,5 +341,184 @@ describe("POST /v1/images/generations", () => {
 
     expect(res.statusCode).toBeGreaterThanOrEqual(500);
     expect(res.json().error.type).toBe("server_error");
+  });
+
+  it("answers 404 model_not_found without calling fetchImpl when active accounts lack gemini-3.1-flash-image", async () => {
+    applyAccountCatalog("acc-1", [
+      {
+        id: "gemini-3.8-flash-medium",
+        displayName: "Gemini 3.8 Flash (Medium)",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: -1,
+      },
+    ]);
+    const mockFetch = vi.fn();
+    const server = buildTestServer(mockFetch as any);
+    const res = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("answers 429 rate_limit_error for cooling capable account, and 400 invalid_request_error for empty pool", async () => {
+    applyAccountCatalog("acc-1", [
+      {
+        id: "gemini-3.1-flash-image",
+        displayName: "Gemini 3.1 Flash Image",
+        maxTokens: null,
+        maxOutputTokens: null,
+        supportsThinking: false,
+        thinkingBudget: null,
+      },
+    ]);
+    store.recordFailure("acc-1", {
+      scope: "gemini-",
+      kind: "quota",
+      until: Date.now() + 2 * 3_600_000 + 30_000,
+      reason: "quota wall",
+    });
+    const mockFetch = vi.fn();
+    const server = buildTestServer(mockFetch as any);
+
+    const coolingRes = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+    expect(coolingRes.statusCode).toBe(429);
+    expect(coolingRes.json().error).toMatchObject({
+      type: "rate_limit_error",
+      code: "rate_limit_exceeded",
+    });
+    expect(coolingRes.json().error.message).toMatch(/~2h/i);
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    store.removeAccount("acc-1");
+    const emptyRes = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+    expect(emptyRes.statusCode).toBe(400);
+    expect(emptyRes.json().error.type).toBe("invalid_request_error");
+    expect(emptyRes.json().error.message).toMatch(/no account in the pool can serve it/i);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 on first-pass upstream 404 across capable accounts and 404 model_not_found on repeat", async () => {
+    store.upsertAccount({
+      id: "acc-2",
+      email: "test2@example.com",
+      refreshToken: "r2",
+      accessToken: "tok2",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "aicode-consumers",
+    });
+    const imageEntry = {
+      id: "gemini-3.1-flash-image",
+      displayName: "Gemini 3.1 Flash Image",
+      maxTokens: null,
+      maxOutputTokens: null,
+      supportsThinking: false,
+      thinkingBudget: null,
+    };
+    applyAccountCatalog("acc-1", [imageEntry]);
+    applyAccountCatalog("acc-2", [imageEntry]);
+
+    const mockFetch = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => '{"error":{"message":"Requested entity was not found."}}',
+    }));
+    const server = buildTestServer(mockFetch as any);
+
+    const first = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+    expect(first.statusCode).toBe(404);
+    expect(first.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    const second = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+    expect(second.statusCode).toBe(404);
+    expect(second.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("answers 403 on first-pass upstream 403 license across capable accounts and 404 model_not_found on repeat", async () => {
+    store.upsertAccount({
+      id: "acc-2",
+      email: "test2@example.com",
+      refreshToken: "r2",
+      accessToken: "tok2",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "aicode-consumers",
+    });
+    const imageEntry = {
+      id: "gemini-3.1-flash-image",
+      displayName: "Gemini 3.1 Flash Image",
+      maxTokens: null,
+      maxOutputTokens: null,
+      supportsThinking: false,
+      thinkingBudget: null,
+    };
+    applyAccountCatalog("acc-1", [imageEntry]);
+    applyAccountCatalog("acc-2", [imageEntry]);
+
+    const mockFetch = vi.fn(async () => ({
+      ok: false,
+      status: 403,
+      text: async () => '{"error":{"message":"User does not have a valid license of this product."}}',
+    }));
+    const server = buildTestServer(mockFetch as any);
+
+    const first = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+    expect(first.statusCode).toBe(403);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    const second = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+    expect(second.statusCode).toBe(404);
+    expect(second.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 });

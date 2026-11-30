@@ -7,7 +7,7 @@ import { ClientDisconnectedError, isPoolRateLimited, UpstreamError } from "../li
 import { AllAccountsFailedError } from "../lib/chat/turn.js";
 import { toOpenAIErrorBody } from "../lib/openai-format/index.js";
 import { t } from "../i18n/index.js";
-import { wireClientDisconnect } from "./chat.js";
+import { poolDetailMessage, wireClientDisconnect } from "./chat.js";
 
 export const VALID_IMAGE_MODELS = new Set(["gemini-3.1-flash-image"]);
 export const DEFAULT_IMAGE_MODEL = "gemini-3.1-flash-image";
@@ -105,18 +105,45 @@ export async function imagesRoutes(
     }
     const size = body.size as string | undefined;
 
-    const accounts =
+    const store =
+      deps.store ?? (deps.imageService || deps.accountService ? undefined : getStore(deps.env));
+    const activeIds = store
+      ? new Set(
+          store
+            .listAccounts()
+            .filter((account) => account.enabled && account.status !== "invalid")
+            .map((account) => account.id),
+        )
+      : null;
+
+    const resolveAccounts = (): AccountService =>
       deps.accountService ??
-      (deps.store
-        ? new AccountService({ store: deps.store, env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
+      (store
+        ? new AccountService({ store, env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
         : deps.fetchImpl
           ? new AccountService({ store: getStore(deps.env), env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
           : getAccountService(deps.env, log));
 
+    const accounts =
+      deps.imageService && !deps.store && !deps.accountService ? undefined : resolveAccounts();
+
+    if (
+      !deps.imageService &&
+      accounts &&
+      activeIds &&
+      activeIds.size > 0 &&
+      [...activeIds].every((id) => accounts.getModelAccess(id, model) === "denied")
+    ) {
+      log.warn({ model }, "model denied across active pool");
+      const mapped = toOpenAIErrorBody(new Error(t("chat.modelNotFound", { model })), 404);
+      reply.status(404).send(mapped.body);
+      return;
+    }
+
     const imageService =
       deps.imageService ??
       new ImageService({
-        accountService: accounts,
+        accountService: accounts ?? resolveAccounts(),
         fetchImpl: deps.fetchImpl,
         env: deps.env,
         logger: log,
@@ -224,8 +251,23 @@ export async function imagesRoutes(
       }
 
       if (error instanceof AllAccountsFailedError) {
-        const status = isPoolRateLimited(error.failures) || error.failures.length === 0 ? 429 : 503;
-        const mapped = toOpenAIErrorBody(error, status);
+        let mapped: ReturnType<typeof toOpenAIErrorBody>;
+        if (error.failures.length === 0) {
+          const summary = accounts?.poolSummary(model);
+          if (summary && summary.enabled > 0) {
+            mapped = toOpenAIErrorBody(
+              new Error(poolDetailMessage(model, summary.soonestCooldownUntil)),
+              429,
+            );
+          } else if (activeIds && activeIds.size > 0) {
+            mapped = toOpenAIErrorBody(new Error(t("chat.modelNotFound", { model })), 404);
+          } else {
+            mapped = toOpenAIErrorBody(new Error(t("chat.poolEmptyNoReset", { model })), 400);
+          }
+        } else {
+          const status = isPoolRateLimited(error.failures) ? 429 : 503;
+          mapped = toOpenAIErrorBody(error, status);
+        }
         log.warn(
           {
             model,

@@ -1,11 +1,23 @@
 import type { FastifyInstance } from "fastify";
 import { getPublicModels, getSupportedEfforts } from "../config/models.js";
+import type { AccountStore } from "../lib/accounts/store.js";
 import { toOpenAIErrorBody } from "../lib/openai-format/index.js";
+import { getStore } from "../lib/runtime.js";
 
-export async function modelsRoutes(app: FastifyInstance): Promise<void> {
+export async function modelsRoutes(
+  app: FastifyInstance,
+  deps: { env?: NodeJS.ProcessEnv; store?: AccountStore } = {},
+): Promise<void> {
   app.get("/v1/models", async (_request, reply) => {
     try {
-      const data = getPublicModels().map((model) => {
+      const store = deps.store ?? getStore(deps.env);
+      const activeIds = new Set(
+        store
+          .listAccounts()
+          .filter((account) => account.enabled && account.status !== "invalid")
+          .map((account) => account.id),
+      );
+      const data = getPublicModels(activeIds, Date.now()).map((model) => {
         const isImageGen = model.id === "gemini-3.1-flash-image";
         const isVision = /^(gemini-|claude-)/i.test(model.id) || isImageGen;
         const supportedEfforts = getSupportedEfforts(model);
