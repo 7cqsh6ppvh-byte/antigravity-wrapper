@@ -266,11 +266,12 @@ export class AccountService {
           }
         }
       }
-      if (relevantCooldowns.length > 0 || futureZeroResets.length > 0) {
+      const accountWaits = [...relevantCooldowns.map((row) => row.until), ...futureZeroResets];
+      if (accountWaits.length > 0) {
         cooling += 1;
+        // An account remains ineligible until ALL of its active waits clear.
+        untils.push(Math.max(...accountWaits));
       }
-      for (const row of relevantCooldowns) untils.push(row.until);
-      for (const resetAt of futureZeroResets) untils.push(resetAt);
     }
 
     return {

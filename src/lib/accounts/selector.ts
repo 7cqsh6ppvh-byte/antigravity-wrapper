@@ -228,7 +228,9 @@ export function orderDecision(
       confirmed.push(candidate);
     }
   }
-  const rankedConfirmed = confirmed.length > 0 ? strategy.rank(confirmed, ctx) : [];
-  const rankedUnknown = unknown.length > 0 ? strategy.rank(unknown, ctx) : [];
+  const rankedConfirmed =
+    confirmed.length > 0 ? strategy.rank(confirmed, { ...ctx, cursorScope: "confirmed" }) : [];
+  const rankedUnknown =
+    unknown.length > 0 ? strategy.rank(unknown, { ...ctx, cursorScope: "unknown" }) : [];
   return { accounts: [...rankedConfirmed, ...rankedUnknown], relaxed: relaxed.length };
 }

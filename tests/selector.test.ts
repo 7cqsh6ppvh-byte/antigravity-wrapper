@@ -804,6 +804,26 @@ describe("orderDecision — per-account model access", () => {
     expect(mixed.accounts.map((acc) => acc.id)).toEqual(["a", "b", "u1", "u2"]);
   });
 
+  it("isolates RoundRobinStrategy cursors across confirmed and unknown partitions", () => {
+    const strategy = createStrategy("round-robin");
+    const c1 = account({ id: "c1", quota: [bucket("gemini-5h", 0.5)] });
+    const c2 = account({ id: "c2", quota: [bucket("gemini-5h", 0.5)] });
+    const u1 = account({ id: "u1", quota: [bucket("gemini-5h", 1)] });
+    const modelAccess = accessByAccount({
+      c1: "confirmed",
+      c2: "confirmed",
+      u1: "unknown",
+    });
+
+    const first = order([u1, c2, c1], "gemini-3.8-flash-high", NOW, strategy, undefined, modelAccess);
+    const second = order([u1, c2, c1], "gemini-3.8-flash-high", NOW, strategy, undefined, modelAccess);
+    const third = order([u1, c2, c1], "gemini-3.8-flash-high", NOW, strategy, undefined, modelAccess);
+
+    expect(first.map((acc) => acc.id)).toEqual(["c1", "c2", "u1"]);
+    expect(second.map((acc) => acc.id)).toEqual(["c2", "c1", "u1"]);
+    expect(third.map((acc) => acc.id)).toEqual(["c1", "c2", "u1"]);
+  });
+
   it("leaves isEligibleForFamily untouched", () => {
     const benched = account({
       id: "cooling",

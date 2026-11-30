@@ -275,12 +275,13 @@ export function removeAccountCatalog(accountId: string): void {
 
 /** Records a temporary runtime denial for `(accountId, runtimeModel)` until `expiresAt`. */
 export function denyModel(accountId: string, runtimeModel: string, expiresAt: number): void {
+  const modelId = runtimeModel.trim();
   let accountDenials = deniedModels.get(accountId);
   if (!accountDenials) {
     accountDenials = new Map<string, number>();
     deniedModels.set(accountId, accountDenials);
   }
-  accountDenials.set(runtimeModel, expiresAt);
+  accountDenials.set(modelId, expiresAt);
 }
 
 /** Clears all runtime denials recorded for `accountId`. */
@@ -293,12 +294,13 @@ export function clearDeniedModels(accountId: string): void {
  * lazily pruning expired entries (`expiresAt <= now`).
  */
 function isRuntimeDenied(accountId: string, runtimeModel: string, now: number): boolean {
+  const modelId = runtimeModel.trim();
   const accountDenials = deniedModels.get(accountId);
   if (!accountDenials) return false;
-  const expiresAt = accountDenials.get(runtimeModel);
+  const expiresAt = accountDenials.get(modelId);
   if (expiresAt === undefined) return false;
   if (expiresAt > now) return true;
-  accountDenials.delete(runtimeModel);
+  accountDenials.delete(modelId);
   if (accountDenials.size === 0) {
     deniedModels.delete(accountId);
   }
@@ -315,14 +317,15 @@ export function getModelAccess(
   runtimeModel: string,
   now: number = Date.now(),
 ): ModelAccess {
-  if (isRuntimeDenied(accountId, runtimeModel, now)) return "denied";
+  const modelId = runtimeModel.trim();
+  if (isRuntimeDenied(accountId, modelId, now)) return "denied";
 
   const entries = accountCatalogs.get(accountId);
   if (entries === undefined) return "unknown";
 
   return entries.some((entry) => {
     const id = entry.id.trim();
-    return isCatalogModel(id) && id === runtimeModel;
+    return isCatalogModel(id) && id === modelId;
   })
     ? "confirmed"
     : "denied";

@@ -843,6 +843,40 @@ describe("POST /admin/accounts/:id/refresh", () => {
     expect(res.statusCode).toBe(200);
     expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("confirmed");
   });
+
+  it("preserves prior denyModel exclusions when refreshQuota fails", async () => {
+    store.upsertAccount({
+      id: "a1",
+      email: "a1@x.com",
+      refreshToken: "r",
+      accessToken: "expired",
+      accessExpiresAt: 0,
+      projectId: "p",
+    });
+    applyAccountCatalog("a1", [
+      {
+        id: "gemini-3.8-flash-low",
+        displayName: "Gemini 3.8 Flash (Low)",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    denyModel("a1", "gemini-3.8-flash-low", Date.now() + 60_000);
+    expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("denied");
+
+    const fetchImpl = vi.fn(
+      async () => new Response("upstream down", { status: 503 }),
+    ) as unknown as typeof fetch;
+
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const res = await app.inject({ method: "POST", url: "/admin/accounts/a1/refresh", headers: auth });
+
+    expect(res.statusCode).toBe(502);
+    expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("denied");
+  });
 });
 
 describe("management", () => {

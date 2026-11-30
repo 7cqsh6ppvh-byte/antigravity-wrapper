@@ -1165,4 +1165,48 @@ describe("per-account model access and scoped poolSummary", () => {
       soonestCooldownUntil: NOW + 12_000,
     });
   });
+
+  it("poolSummary(runtimeModel) takes per-account max wait before pool min across cooldowns and zero-quota resets", async () => {
+    seedReady("a1");
+    seedReady("a2");
+    const fetchImpl = serviceFetch({
+      a1: ["gemini-4-neon-medium"],
+      a2: ["gemini-4-neon-medium"],
+    });
+    const svc = new AccountService({ store, env: ENV, fetchImpl, now: () => NOW });
+    await svc.refreshQuota("a1");
+    await svc.refreshQuota("a2");
+
+    // a1 has a 30s cooldown AND a 5-day zero-quota bucket: it stays ineligible until the 5d reset.
+    svc.applyFailure(
+      "a1",
+      new UpstreamError("transient_rate_limit", 429, "slow", 30_000),
+      "gemini-4-neon-medium",
+    );
+    store.replaceQuota("a1", [
+      {
+        bucketId: "gemini-weekly",
+        window: "weekly",
+        displayName: null,
+        groupName: "Gemini Models",
+        groupDescription: null,
+        bucketDescription: null,
+        remainingFraction: 0,
+        resetAt: NOW + 5 * 24 * 3_600_000,
+        fetchedAt: NOW,
+      },
+    ]);
+    // a2 has a 2h cooldown, which is the soonest time any capable account recovers.
+    svc.applyFailure(
+      "a2",
+      new UpstreamError("quota", 429, "wall", 2 * 3_600_000),
+      "gemini-4-neon-medium",
+    );
+
+    expect(svc.poolSummary("gemini-4-neon-medium")).toEqual({
+      enabled: 2,
+      cooling: 2,
+      soonestCooldownUntil: NOW + 2 * 3_600_000,
+    });
+  });
 });

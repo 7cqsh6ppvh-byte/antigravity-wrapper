@@ -21,6 +21,7 @@ export interface SelectionContext {
   bucketIdPrefix: string | null;
   now: number;
   inFlightByAccount?: ReadonlyMap<string, number>;
+  cursorScope?: string;
 }
 
 export interface LoadBalanceStrategy {

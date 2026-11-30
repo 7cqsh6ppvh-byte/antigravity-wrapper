@@ -526,15 +526,44 @@ describe("POST /v1/images/generations", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
+  it("answers 400 invalid_request_error (not 404) when the only active account has projectId null", async () => {
+    store.removeAccount("acc-1");
+    store.upsertAccount({
+      id: "acc-pending",
+      email: "pending@example.com",
+      refreshToken: "r",
+      accessToken: "tok",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: null,
+    });
+    const mockFetch = vi.fn();
+    const server = buildTestServer(mockFetch as any);
+
+    const res = await server.inject({
+      method: "POST",
+      url: "/v1/images/generations",
+      headers: { authorization: "Bearer test-key" },
+      payload: { prompt: "A cat" },
+    });
+
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error.type).toBe("invalid_request_error");
+    expect(res.json().error.message).toMatch(/no account in the pool can serve it/i);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it("uses the shared getAccountService singleton in production when deps.store and deps.fetchImpl are omitted", async () => {
     resetRuntime();
-    const dir = mkdtempSync(join(tmpdir(), "agw-img-singleton-"));
-    const env = { DB_PATH: join(dir, "t.db") };
-    const singletonStore = getStore(env);
-    const singletonService = getAccountService(env);
-    const server = buildServer("test-key", { env, logger: false });
+    let dir: string | null = null;
+    let server: ReturnType<typeof buildServer> | null = null;
 
     try {
+      dir = mkdtempSync(join(tmpdir(), "agw-img-singleton-"));
+      const env = { DB_PATH: join(dir, "t.db") };
+      const singletonStore = getStore(env);
+      const singletonService = getAccountService(env);
+      server = buildServer("test-key", { env, logger: false });
+
       singletonStore.upsertAccount({
         id: "acc-singleton",
         email: "singleton@example.com",
@@ -576,9 +605,11 @@ describe("POST /v1/images/generations", () => {
       expect(orderForSpy).toHaveBeenCalledWith("gemini-3.1-flash-image");
       expect(poolSummarySpy).toHaveBeenCalledWith("gemini-3.1-flash-image");
     } finally {
-      await server.close();
+      await server?.close();
       resetRuntime();
-      rmSync(dir, { recursive: true, force: true });
+      if (dir !== null) {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 });

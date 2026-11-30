@@ -111,7 +111,9 @@ export async function imagesRoutes(
       ? new Set(
           store
             .listAccounts()
-            .filter((account) => account.enabled && account.status !== "invalid")
+            .filter(
+              (account) => account.enabled && account.status !== "invalid" && Boolean(account.projectId),
+            )
             .map((account) => account.id),
         )
       : null;

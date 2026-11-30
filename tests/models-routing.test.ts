@@ -586,4 +586,14 @@ describe("per-account catalog and runtime denials", () => {
     expect(getMaxOutputTokens("gemini-3.8-flash-high")).toBe(12_345);
     expect(getModelEnum("gemini-3.8-flash-high")).toBe("ENUM_FIRST");
   });
+
+  it("trims whitespace around runtimeModel in denyModel and getModelAccess", () => {
+    applyAccountCatalog("acc-1", [makeEntry("gemini-3.8-flash-high")]);
+    expect(getModelAccess("acc-1", " gemini-3.8-flash-high ", 1000)).toBe("confirmed");
+
+    denyModel("acc-1", " gemini-3.8-flash-high ", 2000);
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("denied");
+    expect(getModelAccess("acc-1", "  gemini-3.8-flash-high  ", 1000)).toBe("denied");
+    expect(getModelAccess("acc-1", " gemini-3.8-flash-high ", 2000)).toBe("confirmed");
+  });
 });

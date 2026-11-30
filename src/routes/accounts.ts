@@ -474,8 +474,8 @@ export async function accountsRoutes(app: FastifyInstance, deps: RouteDeps = {})
     }
     try {
       const service = resolveService();
-      service.clearDeniedModels(request.params.id);
       await service.refreshQuota(request.params.id);
+      service.clearDeniedModels(request.params.id);
       reply.status(200).send({ account: view(store.getAccount(request.params.id)) });
     } catch (error) {
       const mapped = toOpenAIErrorBody(error, 502);
