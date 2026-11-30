@@ -118,8 +118,8 @@ export async function imagesRoutes(
 
     const resolveAccounts = (): AccountService =>
       deps.accountService ??
-      (store
-        ? new AccountService({ store, env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
+      (deps.store
+        ? new AccountService({ store: deps.store, env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
         : deps.fetchImpl
           ? new AccountService({ store: getStore(deps.env), env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
           : getAccountService(deps.env, log));

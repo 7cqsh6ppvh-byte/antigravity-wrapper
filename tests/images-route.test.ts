@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { applyAccountCatalog, resetRegistryForTests } from "../src/config/models.js";
 import { buildServer } from "../src/server.js";
 import { AccountStore } from "../src/lib/accounts/store.js";
+import { getAccountService, getStore, resetRuntime } from "../src/lib/runtime.js";
 import { TOS_VIOLATION_BODY } from "./fixtures/tos.js";
 
 describe("POST /v1/images/generations", () => {
@@ -520,5 +524,61 @@ describe("POST /v1/images/generations", () => {
       code: "model_not_found",
     });
     expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the shared getAccountService singleton in production when deps.store and deps.fetchImpl are omitted", async () => {
+    resetRuntime();
+    const dir = mkdtempSync(join(tmpdir(), "agw-img-singleton-"));
+    const env = { DB_PATH: join(dir, "t.db") };
+    const singletonStore = getStore(env);
+    const singletonService = getAccountService(env);
+    const server = buildServer("test-key", { env, logger: false });
+
+    try {
+      singletonStore.upsertAccount({
+        id: "acc-singleton",
+        email: "singleton@example.com",
+        refreshToken: "r",
+        accessToken: "tok",
+        accessExpiresAt: Date.now() + 3_600_000,
+        projectId: "aicode-consumers",
+      });
+      applyAccountCatalog("acc-singleton", [
+        {
+          id: "gemini-3.1-flash-image",
+          displayName: "Gemini 3.1 Flash Image",
+          maxTokens: null,
+          maxOutputTokens: null,
+          supportsThinking: false,
+          thinkingBudget: null,
+        },
+      ]);
+      singletonStore.recordFailure("acc-singleton", {
+        scope: "gemini-",
+        kind: "quota",
+        until: Date.now() + 2 * 3_600_000 + 30_000,
+        reason: "quota wall",
+      });
+
+      const getModelAccessSpy = vi.spyOn(singletonService, "getModelAccess");
+      const orderForSpy = vi.spyOn(singletonService, "orderFor");
+      const poolSummarySpy = vi.spyOn(singletonService, "poolSummary");
+
+      const res = await server.inject({
+        method: "POST",
+        url: "/v1/images/generations",
+        headers: { authorization: "Bearer test-key" },
+        payload: { prompt: "A cat" },
+      });
+
+      expect(res.statusCode).toBe(429);
+      expect(getModelAccessSpy).toHaveBeenCalledWith("acc-singleton", "gemini-3.1-flash-image");
+      expect(orderForSpy).toHaveBeenCalledWith("gemini-3.1-flash-image");
+      expect(poolSummarySpy).toHaveBeenCalledWith("gemini-3.1-flash-image");
+    } finally {
+      await server.close();
+      resetRuntime();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
