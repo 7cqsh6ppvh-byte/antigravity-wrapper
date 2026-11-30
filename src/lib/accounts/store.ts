@@ -224,6 +224,7 @@ export class AccountStore {
     this.ensureColumns([["status_kind", "TEXT"]]);
     // After the column exists: the migration reads it to name the legacy bench's kind.
     this.migrateCooldowns();
+    this.migrateFreeTierQuotaWindows();
     // Rows parked before the column existed: the only way `enabled` becomes 0 is an
     // operator action, so that is what the backfill records (and only once — afterwards
     // the kind is set and the guard skips them).
@@ -290,6 +291,23 @@ export class AccountStore {
       UPDATE accounts SET status = 'active', cooldown_until = NULL,
         status_kind = CASE WHEN status_kind IN ('quota','rate_limited') THEN NULL ELSE status_kind END
       WHERE status = 'cooldown';
+    `);
+  }
+
+  /**
+   * Repairs free-tier fallback rows persisted with `window = ''` before catalog quota
+   * mapped the 7-day window explicitly, keeping existing snapshots readable on boot.
+   */
+  private migrateFreeTierQuotaWindows(): void {
+    this.db.exec(`
+      UPDATE quota_snapshots
+      SET window = 'weekly',
+          display_name = COALESCE(display_name, 'Weekly Limit Remaining')
+      WHERE bucket_id IN ('gemini-models', '3p-models')
+        AND window = ''
+        AND account_id IN (
+          SELECT id FROM accounts WHERE paid_tier_id IS NULL OR paid_tier_id = 'free-tier'
+        );
     `);
   }
 

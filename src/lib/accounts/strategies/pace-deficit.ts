@@ -25,26 +25,45 @@ function orderByPace(candidates: readonly EligibleCandidate[]): EligibleCandidat
   return [...band, ...outside];
 }
 
+function isFreeTier(candidate: EligibleCandidate): boolean {
+  return candidate.account.paidTierId === "free-tier";
+}
+
 /** The selector's tiering and tolerance band, without eligibility checks or priority. */
 export class PaceDeficitStrategy implements LoadBalanceStrategy {
   readonly name = "pace-deficit";
 
   rank(candidates: readonly EligibleCandidate[], _ctx: SelectionContext): AccountSnapshot[] {
-    const scoredPositive = candidates.filter(
-      (candidate) => candidate.quota !== null && candidate.quota > 0 && candidate.score !== null,
+    const paidScored = candidates.filter(
+      (candidate) =>
+        !isFreeTier(candidate) && candidate.quota !== null && candidate.quota > 0 && candidate.score !== null,
     );
-    const unscoredPositive = candidates.filter(
-      (candidate) => candidate.quota !== null && candidate.quota > 0 && candidate.score === null,
+    const freeScored = candidates.filter(
+      (candidate) =>
+        isFreeTier(candidate) && candidate.quota !== null && candidate.quota > 0 && candidate.score !== null,
     );
-    const unknown = candidates.filter((candidate) => candidate.quota === null);
-    const expiredZero = candidates.filter((candidate) => candidate.quota !== null && candidate.quota <= 0);
-    unscoredPositive.sort((left, right) => {
+    const byQuotaDesc = (left: EligibleCandidate, right: EligibleCandidate): number => {
       const byQuota = (right.quota ?? 0) - (left.quota ?? 0);
       return byQuota !== 0 ? byQuota : byLastUseThenId(left, right);
-    });
+    };
+    const paidUnscored = candidates
+      .filter((candidate) => !isFreeTier(candidate) && candidate.quota !== null && candidate.quota > 0 && candidate.score === null)
+      .sort(byQuotaDesc);
+    const freeUnscored = candidates
+      .filter((candidate) => isFreeTier(candidate) && candidate.quota !== null && candidate.quota > 0 && candidate.score === null)
+      .sort(byQuotaDesc);
+    const unknown = candidates.filter((candidate) => candidate.quota === null);
+    const expiredZero = candidates.filter((candidate) => candidate.quota !== null && candidate.quota <= 0);
     unknown.sort(byLastUseThenId);
     expiredZero.sort(byLastUseThenId);
-    return [...orderByPace(scoredPositive), ...unscoredPositive, ...unknown, ...expiredZero].map(
+    return [
+      ...orderByPace(paidScored),
+      ...orderByPace(freeScored),
+      ...paidUnscored,
+      ...freeUnscored,
+      ...unknown,
+      ...expiredZero,
+    ].map(
       (candidate) => candidate.account,
     );
   }

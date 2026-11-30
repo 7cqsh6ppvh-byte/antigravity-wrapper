@@ -137,7 +137,36 @@ describe("FallbackQuotaStrategy", () => {
     });
 
     expect(result.rows.map((row) => row.bucketId)).toEqual(["gemini-models", "3p-models"]);
+    expect(result.rows.map((row) => row.window)).toEqual(["weekly", "weekly"]);
+    expect(result.rows.map((row) => row.displayName)).toEqual([
+      "Weekly Limit Remaining",
+      "Weekly Limit Remaining",
+    ]);
     expect(summaryCalled(fetchImpl)).toBe(false);
+  });
+
+  it("infers free-tier weekly window when the summary denies access with SUBSCRIPTION_REQUIRED", async () => {
+    const result = await new FallbackQuotaStrategy().fetch({
+      ...CTX,
+      fetchImpl: upstream({ summary: SUBSCRIPTION_403, summaryStatus: 403 }),
+    });
+
+    expect(result.rows.map((row) => row.window)).toEqual(["weekly", "weekly"]);
+    expect(result.failure).toBeNull();
+  });
+
+  it("keeps the 5h window label when CatalogQuotaStrategy runs as fallback for a paid account", async () => {
+    const result = await new CatalogQuotaStrategy().fetch({
+      ...CTX,
+      isFreeTier: false,
+      fetchImpl: upstream(),
+    });
+
+    expect(result.rows.map((row) => row.window)).toEqual(["5h", "5h"]);
+    expect(result.rows.map((row) => row.displayName)).toEqual([
+      "Five Hour Limit Remaining",
+      "Five Hour Limit Remaining",
+    ]);
   });
 
   it("keeps the last failure when no strategy produces rows", async () => {

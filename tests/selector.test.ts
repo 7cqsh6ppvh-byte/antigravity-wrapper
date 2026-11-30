@@ -435,6 +435,54 @@ describe("order — pace deficit", () => {
       "low-unscored",
     ]);
   });
+
+  it("keeps paid accounts ahead of scored free-tier accounts while pacing free-tier among themselves", () => {
+    const now = 10_000_000;
+    // Pro account just started its 5h window (slightly ahead of pace: deficit -0.02),
+    // while Starter accounts have weekly pace deficits (+0.20 and +0.05). Pro still ranks
+    // first at equal priority, and Starter accounts order by their 7-day pace deficit.
+    const pro = account({
+      id: "pro",
+      paidTierId: "g1-pro-tier",
+      quota: [
+        bucket("gemini-5h", 0.96, now + 4.9 * HOUR),
+        bucket("gemini-weekly", 0.6, now + 3 * 24 * HOUR),
+      ],
+    });
+    const starterSlow = account({
+      id: "starter-slow",
+      paidTierId: "free-tier",
+      quota: [{ ...bucket("gemini-models", 0.79, now + 4 * 24 * HOUR), window: "weekly" }],
+    });
+    const starterFresh = account({
+      id: "starter-fresh",
+      paidTierId: "free-tier",
+      quota: [{ ...bucket("gemini-models", 1.0, now + 7 * 24 * HOUR), window: "weekly" }],
+    });
+
+    expect(
+      order([starterFresh, starterSlow, pro], "gemini-3.8-flash-high", now).map((entry) => entry.id),
+    ).toEqual(["pro", "starter-slow", "starter-fresh"]);
+  });
+
+  it("lets explicit priority promote a scored free-tier account ahead of paid accounts", () => {
+    const now = 10_000_000;
+    const pro = account({
+      id: "pro",
+      paidTierId: "g1-pro-tier",
+      quota: [bucket("gemini-5h", 0.9, now + 2.5 * HOUR)],
+    });
+    const starterVip = account({
+      id: "starter-vip",
+      priority: 10,
+      paidTierId: "free-tier",
+      quota: [{ ...bucket("gemini-models", 0.8, now + 6 * 24 * HOUR), window: "weekly" }],
+    });
+
+    expect(
+      order([pro, starterVip], "gemini-3.8-flash-high", now).map((entry) => entry.id),
+    ).toEqual(["starter-vip", "pro"]);
+  });
 });
 
 describe("isEligibleForFamily", () => {

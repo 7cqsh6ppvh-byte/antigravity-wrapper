@@ -31,7 +31,11 @@ export class FallbackQuotaStrategy implements QuotaFetchStrategy {
 
     let failure: QuotaFetchResult["failure"] = null;
     for (const strategy of strategies) {
-      const result = await strategy.fetch(ctx);
+      const effectiveFreeTier =
+        failure?.reason === "subscription_required" ? true : ctx.isFreeTier;
+      const result = await strategy.fetch(
+        effectiveFreeTier === ctx.isFreeTier ? ctx : { ...ctx, isFreeTier: effectiveFreeTier },
+      );
       if (result.rows.length > 0) return { rows: result.rows, failure: null };
       if (result.failure !== null) failure = result.failure;
     }

@@ -734,4 +734,45 @@ describe("AccountStore migration", () => {
     expect(version?.user_version).toBe(1);
     fresh.close();
   });
+
+  it("backfills windowless free-tier catalog quota rows to weekly on boot without altering paid accounts", () => {
+    const path = join(dir, "free-tier-window.db");
+    const initial = new AccountStore(path);
+    initial.upsertAccount({
+      id: "starter",
+      email: "starter@x.com",
+      refreshToken: "r1",
+      accessToken: "a1",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "p",
+    });
+    initial.setPaidTier("starter", { id: "free-tier", name: "Antigravity Starter Quota" });
+    initial.replaceQuota("starter", [
+      bucket({ bucketId: "gemini-models", window: "", displayName: null, remainingFraction: 0.79 }),
+      bucket({ bucketId: "3p-models", window: "", displayName: null, groupName: "Claude and GPT models", remainingFraction: 1 }),
+    ]);
+    initial.upsertAccount({
+      id: "pro",
+      email: "pro@x.com",
+      refreshToken: "r2",
+      accessToken: "a2",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "p",
+    });
+    initial.setPaidTier("pro", { id: "g1-pro-tier", name: "Google AI Pro" });
+    initial.replaceQuota("pro", [
+      bucket({ bucketId: "gemini-models", window: "", displayName: null, remainingFraction: 0.9 }),
+    ]);
+    initial.close();
+
+    const reopened = new AccountStore(path);
+    expect(reopened.getQuota("starter").map((row) => [row.bucketId, row.window, row.displayName])).toEqual([
+      ["gemini-models", "weekly", "Weekly Limit Remaining"],
+      ["3p-models", "weekly", "Weekly Limit Remaining"],
+    ]);
+    expect(reopened.getQuota("pro").map((row) => [row.bucketId, row.window])).toEqual([
+      ["gemini-models", ""],
+    ]);
+    reopened.close();
+  });
 });

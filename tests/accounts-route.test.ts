@@ -1280,4 +1280,106 @@ describe("management", () => {
       },
     ]);
   });
+
+  it("shows weekly quota for Antigravity Starter Quota accounts on /admin/accounts/quota and /accounts/quota after refresh", async () => {
+    store.upsertAccount({
+      id: "starter",
+      email: "starter@gmail.com",
+      refreshToken: "r-starter",
+      accessToken: "t-starter",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "p-starter",
+    });
+    store.replaceQuota("a1", [
+      {
+        bucketId: "gemini-5h", window: "5h", displayName: "Five Hour Limit Remaining", groupName: "Gemini Models",
+        groupDescription: null, bucketDescription: null, remainingFraction: 0.96,
+        resetAt: Date.now() + 3_600_000, fetchedAt: Date.now(),
+      },
+      {
+        bucketId: "gemini-weekly", window: "weekly", displayName: "Weekly Limit Remaining", groupName: "Gemini Models",
+        groupDescription: null, bucketDescription: null, remainingFraction: 0.6,
+        resetAt: Date.now() + 3 * 86_400_000, fetchedAt: Date.now(),
+      },
+    ]);
+    store.setPaidTier("a1", { id: "g1-pro-tier", name: "Google AI Pro" });
+
+    const starterResetGemini = new Date(Date.now() + 4 * 86_400_000 + 4 * 3_600_000).toISOString();
+    const starterReset3p = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes("loadCodeAssist")) {
+        return new Response(
+          JSON.stringify({
+            cloudaicompanionProject: "p-starter",
+            paidTier: { id: "free-tier", name: "Antigravity Starter Quota" },
+          }),
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          models: {
+            "gemini-3.8-flash-low": {
+              quotaInfo: { remainingFraction: 0.78684, resetTime: starterResetGemini },
+            },
+            "claude-opus-4-6-thinking": {
+              quotaInfo: { remainingFraction: 1, resetTime: starterReset3p },
+            },
+          },
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    await app.close();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const refreshRes = await app.inject({
+      method: "POST",
+      url: "/admin/accounts/starter/refresh",
+      headers: auth,
+    });
+    expect(refreshRes.statusCode).toBe(200);
+
+    const adminQuota = await app.inject({ method: "GET", url: "/admin/accounts/quota", headers: auth });
+    expect(adminQuota.statusCode).toBe(200);
+    const adminBody = adminQuota.json() as Record<string, any>;
+    const starterRow = adminBody.accounts.find((acc: any) => acc.id === "starter");
+    expect(starterRow).toEqual({
+      id: "starter",
+      email: "starter@gmail.com",
+      state: "active",
+      tier: "Antigravity Starter Quota",
+      gemini: {
+        weekly: { remainingPercent: 79, resetsIn: expect.any(String) },
+      },
+      claudeGpt: {
+        weekly: { remainingPercent: 100, resetsIn: expect.any(String) },
+      },
+    });
+
+    const poolQuota = await app.inject({ method: "GET", url: "/accounts/quota", headers: auth });
+    expect(poolQuota.statusCode).toBe(200);
+    const poolBody = poolQuota.json() as Record<string, any>;
+    expect(poolBody.gemini["5h"].measuredAccounts).toBe(1);
+    expect(poolBody.gemini.weekly.measuredAccounts).toBe(2);
+    expect(poolBody.gemini.weekly.remainingPercent).toBe(69);
+    expect(poolBody.gemini.weekly.worstRemainingPercent).toBe(60);
+    expect(poolBody.claudeGpt.weekly.measuredAccounts).toBe(1);
+    expect(poolBody.claudeGpt.weekly.remainingPercent).toBe(100);
+
+    const detailed = await app.inject({
+      method: "GET",
+      url: "/admin/accounts/quota?detailed=true",
+      headers: auth,
+    });
+    const detailedStarter = detailed.json().accounts.find((acc: any) => acc.id === "starter");
+    expect(detailedStarter.groups[0].buckets[0]).toMatchObject({
+      bucketId: "gemini-models",
+      window: "weekly",
+      name: "Weekly Limit Remaining",
+      remainingPercent: 79,
+      windowElapsedPercent: expect.any(Number),
+      pacingDeficit: expect.any(Number),
+    });
+  });
 });

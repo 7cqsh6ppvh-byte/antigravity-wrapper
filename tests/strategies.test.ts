@@ -139,6 +139,18 @@ describe("QuotaFirstStrategy", () => {
     expect(input.map((item) => item.account.id)).toEqual(["b", "a", "c"]);
   });
 
+  it("orders paid positive quota ahead of free-tier positive quota", () => {
+    const ranked = strategy.rank(
+      [
+        candidate("starter-full", 1.0, null, { paidTierId: "free-tier" }),
+        candidate("pro-low", 0.2, null, { paidTierId: "g1-pro-tier" }),
+        candidate("starter-half", 0.5, null, { paidTierId: "free-tier" }),
+      ],
+      ctx(),
+    );
+    expect(ids(ranked)).toEqual(["pro-low", "starter-full", "starter-half"]);
+  });
+
   it("returns an empty list for no candidates", () => {
     expect(strategy.rank([], ctx())).toEqual([]);
   });

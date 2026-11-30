@@ -608,12 +608,56 @@ describe("refreshQuota", () => {
 
     const quota = store.getQuota("a1");
     expect(quota.map((row) => row.bucketId)).toEqual(["gemini-models", "3p-models"]);
+    expect(quota.map((row) => row.window)).toEqual(["weekly", "weekly"]);
+    expect(quota.map((row) => row.displayName)).toEqual([
+      "Weekly Limit Remaining",
+      "Weekly Limit Remaining",
+    ]);
     expect(quota[0]?.remainingFraction).toBe(0.35);
     expect(quota[0]?.resetAt).toBe(Date.parse("2026-10-19T20:39:33Z"));
     expect(quota[1]?.remainingFraction).toBe(0.7);
     // Quota was observed, just not through the summary: there is no error to report.
     expect(store.getAccount("a1")?.quotaSummaryError).toBeNull();
     expect(store.getAccount("a1")?.status).toBe("active");
+  });
+
+  it("persists weekly window and displayName for Antigravity Starter Quota accounts", async () => {
+    seed();
+    await new AccountService({
+      store,
+      env: ENV,
+      fetchImpl: upstream({
+        catalog: {
+          models: {
+            "gemini-3.8-flash-low": {
+              quotaInfo: { remainingFraction: 0.79, resetTime: "2026-12-04T17:35:54Z" },
+            },
+            "claude-opus-4-6-thinking": {
+              quotaInfo: { remainingFraction: 1, resetTime: "2026-12-07T13:18:18Z" },
+            },
+          },
+        },
+        codeAssist: {
+          cloudaicompanionProject: "p",
+          paidTier: { id: "free-tier", name: "Antigravity Starter Quota" },
+        },
+      }),
+    }).refreshQuota("a1");
+
+    const quota = store.getQuota("a1");
+    expect(quota).toHaveLength(2);
+    expect(quota[0]).toMatchObject({
+      bucketId: "gemini-models",
+      window: "weekly",
+      displayName: "Weekly Limit Remaining",
+      remainingFraction: 0.79,
+    });
+    expect(quota[1]).toMatchObject({
+      bucketId: "3p-models",
+      window: "weekly",
+      displayName: "Weekly Limit Remaining",
+      remainingFraction: 1,
+    });
   });
 
   it("keeps the paid summary over the catalog's quotaInfo", async () => {
