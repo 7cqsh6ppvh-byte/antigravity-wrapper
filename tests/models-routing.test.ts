@@ -1,14 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  applyAccountCatalog,
   applyCatalog,
+  clearDeniedModels,
+  denyModel,
   getMaxOutputTokens,
+  getModelAccess,
   getPublicModels,
   getSupportedEfforts,
   getModelEnum,
   getThinkingConfig,
   normalizeEffort,
+  removeAccountCatalog,
   resetRegistryForTests,
   resolveRuntimeModel,
+  type CatalogEntry,
   type ReasoningEffort,
 } from "../src/config/models.js";
 import { CATALOG } from "./fixtures/catalog.js";
@@ -372,5 +378,192 @@ describe("getSupportedEfforts", () => {
 
     const gptOss = getPublicModels().find((m) => m.id === "gpt-oss-120b")!;
     expect(getSupportedEfforts(gptOss)).toEqual(["low", "medium", "high"]);
+  });
+});
+
+function makeEntry(id: string, overrides: Partial<CatalogEntry> = {}): CatalogEntry {
+  return {
+    id,
+    displayName: overrides.displayName ?? null,
+    maxTokens: overrides.maxTokens ?? 1_048_576,
+    maxOutputTokens: overrides.maxOutputTokens ?? 65_536,
+    supportsThinking: overrides.supportsThinking ?? true,
+    thinkingBudget: overrides.thinkingBudget ?? -1,
+    ...(overrides.backendEnum !== undefined ? { backendEnum: overrides.backendEnum } : {}),
+    ...(overrides.thinkingLevel !== undefined ? { thinkingLevel: overrides.thinkingLevel } : {}),
+  };
+}
+
+describe("per-account catalog and runtime denials", () => {
+  it("tracks per-account access states and preserves previous list on empty refresh", () => {
+    expect(getModelAccess("acc-never", "gemini-3.8-flash-high")).toBe("unknown");
+
+    applyAccountCatalog("acc-1", [
+      makeEntry("gemini-3.8-flash-high", { displayName: "Gemini 3.8 Flash (High)" }),
+      makeEntry("claude-opus-4-6-thinking", { displayName: "Claude Opus 4.6 (Thinking)" }),
+      makeEntry("chat_20706", { displayName: "-" }),
+    ]);
+
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high")).toBe("confirmed");
+    expect(getModelAccess("acc-1", "claude-opus-4-6-thinking")).toBe("confirmed");
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-low")).toBe("denied");
+    expect(getModelAccess("acc-1", "chat_20706")).toBe("denied");
+    expect(getModelAccess("acc-never", "gemini-3.8-flash-high")).toBe("unknown");
+
+    // Empty refresh preserves previous list and leaves unrefreshed accounts as unknown.
+    applyAccountCatalog("acc-1", []);
+    applyAccountCatalog("acc-never", []);
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high")).toBe("confirmed");
+    expect(getModelAccess("acc-never", "gemini-3.8-flash-high")).toBe("unknown");
+
+    // Non-empty refresh replaces the previous account catalog.
+    applyAccountCatalog("acc-1", [makeEntry("gemini-2.5-pro", { displayName: "Gemini 2.5 Pro" })]);
+    expect(getModelAccess("acc-1", "gemini-2.5-pro")).toBe("confirmed");
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high")).toBe("denied");
+  });
+
+  it("unions only activeAccountIds when provided, or all accounts plus unscoped entries when omitted", () => {
+    applyCatalog([makeEntry("gemini-2.5-pro", { displayName: "Gemini 2.5 Pro" })]);
+    applyAccountCatalog("acc-1", [makeEntry("gemini-3.8-flash-high", { displayName: "Gemini 3.8 Flash (High)" })]);
+    applyAccountCatalog("acc-2", [makeEntry("claude-opus-4-6-thinking", { displayName: "Claude Opus 4.6 (Thinking)" })]);
+
+    expect(getPublicModels().map((m) => m.id).sort()).toEqual([
+      "claude-opus-4-6",
+      "gemini-2.5-pro",
+      "gemini-3.8-flash",
+    ]);
+
+    expect(getPublicModels(new Set(["acc-1", "acc-2"])).map((m) => m.id).sort()).toEqual([
+      "claude-opus-4-6",
+      "gemini-3.8-flash",
+    ]);
+
+    // Disabling acc-2 drops its exclusive model.
+    expect(getPublicModels(new Set(["acc-1"])).map((m) => m.id)).toEqual(["gemini-3.8-flash"]);
+
+    // An unrefreshed active account keeps unscoped models advertised because its access is "unknown".
+    expect(getPublicModels(new Set(["acc-1", "acc-unknown"])).map((m) => m.id).sort()).toEqual([
+      "gemini-2.5-pro",
+      "gemini-3.8-flash",
+    ]);
+
+    // Removing acc-2 drops its exclusive model from the unscoped union too.
+    removeAccountCatalog("acc-2");
+    expect(getPublicModels().map((m) => m.id).sort()).toEqual([
+      "gemini-2.5-pro",
+      "gemini-3.8-flash",
+    ]);
+  });
+
+  it("handles empty activeAccountIds Set differently for unscoped vs per-account catalogs", () => {
+    applyCatalog([makeEntry("gemini-2.5-pro", { displayName: "Gemini 2.5 Pro" })]);
+    expect(getPublicModels(new Set()).map((m) => m.id)).toEqual(["gemini-2.5-pro"]);
+
+    resetRegistryForTests();
+    applyAccountCatalog("acc-1", [makeEntry("gemini-3.8-flash-high", { displayName: "Gemini 3.8 Flash (High)" })]);
+    expect(getPublicModels(new Set())).toEqual([]);
+  });
+
+  it("applies temporary runtime denials, prunes expired denials, and clears immediately", () => {
+    applyAccountCatalog("acc-1", [makeEntry("gemini-3.8-flash-high")]);
+
+    denyModel("acc-1", "gemini-3.8-flash-high", 1000);
+    denyModel("acc-unknown", "gemini-3.8-flash-high", 1000);
+
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 999)).toBe("denied");
+    expect(getModelAccess("acc-unknown", "gemini-3.8-flash-high", 999)).toBe("denied");
+
+    // Boundary expiresAt <= now prunes the denial and restores original access.
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("confirmed");
+    expect(getModelAccess("acc-unknown", "gemini-3.8-flash-high", 1000)).toBe("unknown");
+
+    // Confirm entry was actually pruned even when checked at an earlier timestamp.
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 500)).toBe("confirmed");
+    expect(getModelAccess("acc-unknown", "gemini-3.8-flash-high", 500)).toBe("unknown");
+
+    // clearDeniedModels clears denials immediately while preserving account catalog.
+    denyModel("acc-1", "gemini-3.8-flash-high", 2000);
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("denied");
+    clearDeniedModels("acc-1");
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("confirmed");
+    expect(getModelAccess("acc-1", "gemini-2.5-pro", 1000)).toBe("denied");
+
+    // removeAccountCatalog clears both catalog and denials immediately.
+    denyModel("acc-1", "gemini-3.8-flash-high", 2000);
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("denied");
+    removeAccountCatalog("acc-1");
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("unknown");
+    applyAccountCatalog("acc-1", [makeEntry("gemini-3.8-flash-high")]);
+    expect(getModelAccess("acc-1", "gemini-3.8-flash-high", 1000)).toBe("confirmed");
+  });
+
+  it("hides a public model only when every variant is denied across all active accounts without stripping variants", () => {
+    applyAccountCatalog("acc-1", [
+      makeEntry("gemini-3.8-flash-low", { displayName: "Gemini 3.8 Flash (Low)", maxOutputTokens: 16_000 }),
+      makeEntry("gemini-3.8-flash-high", {
+        displayName: "Gemini 3.8 Flash (High)",
+        maxOutputTokens: 32_000,
+        backendEnum: "MODEL_FLASH_HIGH",
+      }),
+    ]);
+    applyAccountCatalog("acc-2", [
+      makeEntry("gemini-3.8-flash-low", { displayName: "Gemini 3.8 Flash (Low)", maxOutputTokens: 16_000 }),
+      makeEntry("gemini-3.8-flash-high", {
+        displayName: "Gemini 3.8 Flash (High)",
+        maxOutputTokens: 32_000,
+        backendEnum: "MODEL_FLASH_HIGH",
+      }),
+    ]);
+
+    const active = new Set(["acc-1", "acc-2"]);
+    denyModel("acc-1", "gemini-3.8-flash-high", 2000);
+    denyModel("acc-2", "gemini-3.8-flash-high", 2000);
+
+    // -low remains un-denied, so public model stays advertised with BOTH variants intact.
+    const visible = getPublicModels(active, 1000);
+    expect(visible.map((m) => m.id)).toEqual(["gemini-3.8-flash"]);
+    expect(visible[0]?.variants.map((v) => v.runtimeId).sort()).toEqual([
+      "gemini-3.8-flash-high",
+      "gemini-3.8-flash-low",
+    ]);
+    // No silent downgrade from "high" to "-low".
+    expect(resolveRuntimeModel("gemini-3.8-flash", "high", active, 1000)).toBe("gemini-3.8-flash-high");
+
+    // Once every variant is denied across all active accounts, the public model is hidden.
+    denyModel("acc-1", "gemini-3.8-flash-low", 2000);
+    denyModel("acc-2", "gemini-3.8-flash-low", 2000);
+    expect(getPublicModels(active, 1000)).toEqual([]);
+    expect(resolveRuntimeModel("gemini-3.8-flash", "high", active, 1000)).toBe("gemini-3.8-flash");
+
+    // Variant metadata remains accessible across all discovered catalogs even when hidden for active accounts.
+    expect(getModelEnum("gemini-3.8-flash-high")).toBe("MODEL_FLASH_HIGH");
+    expect(getMaxOutputTokens("gemini-3.8-flash-high")).toBe(32_000);
+    expect(getThinkingConfig("gemini-3.8-flash-high", "high")).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "HIGH",
+    });
+  });
+
+  it("preserves first-seen unscoped entries per trimmed runtimeId across repeated applyCatalog calls", () => {
+    applyCatalog([
+      makeEntry(" gemini-3.8-flash-high ", {
+        displayName: "First Flash (High)",
+        maxOutputTokens: 12_345,
+        backendEnum: "ENUM_FIRST",
+      }),
+    ]);
+    applyCatalog([
+      makeEntry("gemini-3.8-flash-high", {
+        displayName: "Second Flash (High)",
+        maxOutputTokens: 99_999,
+        backendEnum: "ENUM_SECOND",
+      }),
+    ]);
+
+    const models = getPublicModels();
+    expect(models).toHaveLength(1);
+    expect(models[0]?.label).toBe("First Flash");
+    expect(getMaxOutputTokens("gemini-3.8-flash-high")).toBe(12_345);
+    expect(getModelEnum("gemini-3.8-flash-high")).toBe("ENUM_FIRST");
   });
 });
