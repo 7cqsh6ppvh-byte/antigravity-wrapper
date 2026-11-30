@@ -1,11 +1,19 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { ModelAccess } from "../src/config/models.js";
 import {
   familyBucketPrefix,
   isEligibleForFamily,
   order,
   orderDecision,
   summarizeQuota,
+  type ModelAccessResolver,
 } from "../src/lib/accounts/selector.js";
+import { createStrategy } from "../src/lib/accounts/strategies/registry.js";
+import type {
+  EligibleCandidate,
+  LoadBalanceStrategy,
+  SelectionContext,
+} from "../src/lib/accounts/strategies/types.js";
 import type { AccountSnapshot, CooldownRow } from "../src/lib/accounts/store.js";
 import { REAL_POOL, REAL_POOL_NOW } from "./fixtures/pool.js";
 
@@ -604,5 +612,206 @@ describe("orderDecision — the single-eligible-account exception", () => {
   it("keeps order() returning the plain list", () => {
     const open = account({ id: "open", quota: [bucket("gemini-5h", 0.5)] });
     expect(order([open], "gemini-3.8-flash-high", NOW).map((a) => a.id)).toEqual(["open"]);
+  });
+});
+
+describe("orderDecision — per-account model access", () => {
+  const accessByAccount = (map: Record<string, ModelAccess>): ModelAccessResolver =>
+    (accountId) => map[accountId] ?? "unknown";
+
+  it("excludes denied accounts regardless of priority or quota and surfaces an entitled #5 account", () => {
+    const pool = [
+      account({ id: "denied-1", priority: 100, quota: [bucket("gemini-5h", 1)] }),
+      account({ id: "denied-2", priority: 50, quota: [bucket("gemini-5h", 0.9)] }),
+      account({ id: "denied-3", priority: 10, quota: [bucket("gemini-5h", 0.8)] }),
+      account({ id: "denied-4", priority: 0, quota: [bucket("gemini-5h", 0.7)] }),
+      account({ id: "entitled-5", priority: -5, quota: [bucket("gemini-5h", 0.1)] }),
+    ];
+    const resolver = vi.fn(
+      accessByAccount({
+        "denied-1": "denied",
+        "denied-2": "denied",
+        "denied-3": "denied",
+        "denied-4": "denied",
+        "entitled-5": "confirmed",
+      }),
+    );
+
+    const decision = orderDecision(pool, "gemini-3.8-flash-high", NOW, undefined, undefined, resolver);
+
+    expect(decision.accounts.map((a) => a.id)).toEqual(["entitled-5"]);
+    expect(decision.relaxed).toBe(0);
+    expect(resolver).toHaveBeenCalledWith("denied-1", "gemini-3.8-flash-high");
+    expect(resolver).toHaveBeenCalledWith("entitled-5", "gemini-3.8-flash-high");
+    expect(
+      order(pool, "gemini-3.8-flash-high", NOW, undefined, undefined, resolver).map((a) => a.id),
+    ).toEqual(["entitled-5"]);
+  });
+
+  it("keeps denied accounts excluded during the transient_rate_limit relaxation pass", () => {
+    const deniedThrottled = account({
+      id: "denied-throttled",
+      priority: 10,
+      cooldowns: [cooling("gemini-", "transient_rate_limit", NOW + 30_000)],
+      quota: [bucket("gemini-5h", 0.9)],
+    });
+    const entitledThrottled = account({
+      id: "entitled-throttled",
+      priority: 0,
+      cooldowns: [cooling("gemini-", "transient_rate_limit", NOW + 30_000)],
+      quota: [bucket("gemini-5h", 0.4)],
+    });
+    const deniedOpen = account({
+      id: "denied-open",
+      priority: 20,
+      quota: [bucket("gemini-5h", 1)],
+    });
+    const resolver = accessByAccount({
+      "denied-throttled": "denied",
+      "denied-open": "denied",
+      "entitled-throttled": "confirmed",
+    });
+
+    const deniedOnly = orderDecision(
+      [deniedThrottled],
+      "gemini-3.8-flash-high",
+      NOW,
+      undefined,
+      undefined,
+      resolver,
+    );
+    expect(deniedOnly.accounts).toEqual([]);
+    expect(deniedOnly.relaxed).toBe(0);
+
+    const mixed = orderDecision(
+      [deniedThrottled, entitledThrottled],
+      "gemini-3.8-flash-high",
+      NOW,
+      undefined,
+      undefined,
+      resolver,
+    );
+    expect(mixed.accounts.map((a) => a.id)).toEqual(["entitled-throttled"]);
+    expect(mixed.relaxed).toBe(1);
+
+    const openDeniedWithThrottled = orderDecision(
+      [deniedOpen, entitledThrottled],
+      "gemini-3.8-flash-high",
+      NOW,
+      undefined,
+      undefined,
+      resolver,
+    );
+    expect(openDeniedWithThrottled.accounts.map((a) => a.id)).toEqual(["entitled-throttled"]);
+    expect(openDeniedWithThrottled.relaxed).toBe(1);
+  });
+
+  it("orders confirmed accounts ahead of unknown accounts even when unknown has higher priority", () => {
+    const unknownVip = account({
+      id: "unknown-vip",
+      priority: 10,
+      quota: [bucket("gemini-5h", 1)],
+    });
+    const confirmedLow = account({
+      id: "confirmed-low",
+      priority: -1,
+      quota: [bucket("gemini-5h", 0.1)],
+    });
+    const resolver = accessByAccount({
+      "unknown-vip": "unknown",
+      "confirmed-low": "confirmed",
+    });
+
+    const decision = orderDecision(
+      [unknownVip, confirmedLow],
+      "gemini-3.8-flash-high",
+      NOW,
+      undefined,
+      undefined,
+      resolver,
+    );
+
+    expect(decision.accounts.map((a) => a.id)).toEqual(["confirmed-low", "unknown-vip"]);
+    expect(decision.relaxed).toBe(0);
+  });
+
+  it("invokes strategy.rank once when all surviving candidates are confirmed and ranks partitions independently when both are non-empty", () => {
+    const roundRobin = createStrategy("round-robin");
+    const rankSpy = vi.fn((candidates: readonly EligibleCandidate[], ctx: SelectionContext) =>
+      roundRobin.rank(candidates, ctx),
+    );
+    const spiedStrategy: LoadBalanceStrategy = {
+      name: roundRobin.name,
+      rank: rankSpy,
+    };
+
+    const a = account({ id: "a", quota: [bucket("gemini-5h", 0.5)] });
+    const b = account({ id: "b", quota: [bucket("gemini-5h", 0.5)] });
+    const denied = account({ id: "denied", quota: [bucket("gemini-5h", 1)] });
+    const allConfirmed = accessByAccount({ a: "confirmed", b: "confirmed", denied: "denied" });
+
+    const first = orderDecision(
+      [a, b, denied],
+      "gemini-3.8-flash-high",
+      NOW,
+      spiedStrategy,
+      undefined,
+      allConfirmed,
+    );
+    expect(first.accounts.map((acc) => acc.id)).toEqual(["a", "b"]);
+    expect(rankSpy).toHaveBeenCalledTimes(1);
+
+    const second = orderDecision(
+      [a, b, denied],
+      "gemini-3.8-flash-high",
+      NOW,
+      spiedStrategy,
+      undefined,
+      allConfirmed,
+    );
+    expect(second.accounts.map((acc) => acc.id)).toEqual(["b", "a"]);
+    expect(rankSpy).toHaveBeenCalledTimes(2);
+
+    // Both partitions non-empty: confirmed and unknown are ranked independently via strategy.rank.
+    const freshRoundRobin = createStrategy("round-robin");
+    const mixedRankSpy = vi.fn((candidates: readonly EligibleCandidate[], ctx: SelectionContext) =>
+      freshRoundRobin.rank(candidates, ctx),
+    );
+    const mixedStrategy: LoadBalanceStrategy = {
+      name: freshRoundRobin.name,
+      rank: mixedRankSpy,
+    };
+    const u1 = account({ id: "u1", priority: 50, quota: [bucket("gemini-5h", 1)] });
+    const u2 = account({ id: "u2", priority: 0, quota: [bucket("gemini-5h", 0.9)] });
+    const mixedResolver = accessByAccount({
+      a: "confirmed",
+      b: "confirmed",
+      u1: "unknown",
+      u2: "unknown",
+    });
+
+    const mixed = orderDecision(
+      [u1, b, u2, a],
+      "gemini-3.8-flash-high",
+      NOW,
+      mixedStrategy,
+      undefined,
+      mixedResolver,
+    );
+    expect(mixedRankSpy).toHaveBeenCalledTimes(2);
+    expect(mixedRankSpy.mock.calls[0]?.[0]?.map((c) => c.account.id)).toEqual(["b", "a"]);
+    expect(mixedRankSpy.mock.calls[1]?.[0]?.map((c) => c.account.id)).toEqual(["u1", "u2"]);
+    expect(mixed.accounts.map((acc) => acc.id)).toEqual(["a", "b", "u1", "u2"]);
+  });
+
+  it("leaves isEligibleForFamily untouched", () => {
+    const benched = account({
+      id: "cooling",
+      cooldowns: [cooling("3p-")],
+      quota: [bucket("gemini-5h", 0.5)],
+    });
+    expect(isEligibleForFamily(benched, "gemini-", NOW)).toBe(true);
+    expect(isEligibleForFamily(benched, "3p-", NOW)).toBe(false);
+    expect(isEligibleForFamily).toHaveLength(3);
   });
 });
