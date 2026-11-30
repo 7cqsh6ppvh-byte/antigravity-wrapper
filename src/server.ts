@@ -96,7 +96,7 @@ export function buildServer(
     }
   });
 
-  app.register(modelsRoutes);
+  app.register(modelsRoutes, deps);
   app.register(chatRoutes, deps);
   app.register(accountsRoutes, deps);
   app.register(imagesRoutes, deps);

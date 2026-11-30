@@ -360,6 +360,19 @@ describe("PriorityTieredStrategy", () => {
   it("returns an empty list for no candidates", () => {
     expect(new PriorityTieredStrategy(new QuotaFirstStrategy()).rank([], ctx())).toEqual([]);
   });
+
+  it("isolates RoundRobinStrategy cursors across priority tiers", () => {
+    const strategy = new PriorityTieredStrategy(new RoundRobinStrategy());
+    const pool = [
+      candidate("a", null, null, { priority: 0 }),
+      candidate("b", null, null, { priority: 0 }),
+      candidate("low", null, null, { priority: -1 }),
+    ];
+
+    expect(ids(strategy.rank(pool, ctx()))).toEqual(["a", "b", "low"]);
+    expect(ids(strategy.rank(pool, ctx()))).toEqual(["b", "a", "low"]);
+    expect(ids(strategy.rank(pool, ctx()))).toEqual(["a", "b", "low"]);
+  });
 });
 
 describe("createStrategy", () => {

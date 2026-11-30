@@ -138,22 +138,46 @@ function labelOf(entry: CatalogEntry, fallback: string): string {
   return stripped.length > 0 ? stripped : fallback;
 }
 
-/**
- * The registry keyed by public id. It **accumulates**: discovery runs per account, so a
- * second account's catalog adds to the first rather than replacing it. That is what makes
- * the advertised list the union of the pool (spec D8) and what keeps the last good catalog
- * across a failed refresh (spec §8).
- */
-let registry = new Map<string, CatalogModel>();
+/** Per-account reachability of a runtime model. */
+export type ModelAccess = "confirmed" | "unknown" | "denied";
 
 /**
- * Folds catalog entries into the registry.
- *
- * Entries are sorted by runtime id first, so the outcome does not depend on the backend's
- * JSON key order: a group's label and its variant order are then the same on every run.
+ * Unscoped catalog entries (from legacy callers or tests without an account id).
+ * Appends new entries preserving first-seen per trimmed `runtimeId`.
  */
-export function applyCatalog(entries: readonly CatalogEntry[]): void {
-  for (const entry of [...entries].sort((left, right) => left.id.localeCompare(right.id))) {
+let unscopedEntries: CatalogEntry[] = [];
+const unscopedSeenRuntimeIds = new Set<string>();
+
+/** Per-account discovered catalog entries keyed by account id. */
+let accountCatalogs = new Map<string, CatalogEntry[]>();
+
+/**
+ * Negative exclusion registry: per-account runtime model denials mapped to expiration
+ * timestamp (`expiresAt` ms). Active while `expiresAt > now`.
+ */
+let deniedModels = new Map<string, Map<string, number>>();
+
+/**
+ * Derived union of `unscopedEntries` and all `accountCatalogs`, keyed by public id.
+ * Keeps every discovered family and variant across the pool (spec D8, §8).
+ */
+let allModels = new Map<string, CatalogModel>();
+
+/** Derived index across all discovered variants, keyed by `runtimeId`. */
+let allVariantsIndex = new Map<string, CatalogVariant>();
+
+/**
+ * Pure helper folding raw catalog entries into public `CatalogModel` groups.
+ *
+ * Entries are sorted by trimmed runtime id first, so the outcome does not depend on the
+ * backend's JSON key order: a group's label and its variant order are then the same on
+ * every run.
+ */
+function buildModels(entries: readonly CatalogEntry[]): Map<string, CatalogModel> {
+  const models = new Map<string, CatalogModel>();
+  for (const entry of [...entries].sort((left, right) =>
+    left.id.trim().localeCompare(right.id.trim()),
+  )) {
     const runtimeId = entry.id.trim();
     if (!isCatalogModel(runtimeId)) continue;
 
@@ -170,7 +194,7 @@ export function applyCatalog(entries: readonly CatalogEntry[]): void {
       thinkingLevel: entry.thinkingLevel ?? null,
     };
 
-    const existing = registry.get(base);
+    const existing = models.get(base);
     if (existing) {
       if (!existing.variants.some((known) => known.runtimeId === runtimeId)) {
         existing.variants.push(variant);
@@ -184,7 +208,7 @@ export function applyCatalog(entries: readonly CatalogEntry[]): void {
       continue;
     }
 
-    registry.set(base, {
+    models.set(base, {
       id: base,
       label: labelOf(entry, base),
       contextWindow: entry.maxTokens ?? 0,
@@ -192,18 +216,155 @@ export function applyCatalog(entries: readonly CatalogEntry[]): void {
       variants: [variant],
     });
   }
+  return models;
 }
 
-export function getPublicModels(): readonly CatalogModel[] {
-  return [...registry.values()];
+function rebuildAllModels(): void {
+  const allEntries: CatalogEntry[] = [...unscopedEntries];
+  for (const entries of accountCatalogs.values()) {
+    allEntries.push(...entries);
+  }
+  allModels = buildModels(allEntries);
+  const variantsIndex = new Map<string, CatalogVariant>();
+  for (const model of allModels.values()) {
+    for (const variant of model.variants) {
+      variantsIndex.set(variant.runtimeId, variant);
+    }
+  }
+  allVariantsIndex = variantsIndex;
+}
+
+/**
+ * Folds unscoped catalog entries into the registry, preserving first-seen entries per
+ * trimmed `runtimeId` across repeated calls.
+ */
+export function applyCatalog(entries: readonly CatalogEntry[]): void {
+  let added = false;
+  for (const entry of [...entries].sort((left, right) =>
+    left.id.trim().localeCompare(right.id.trim()),
+  )) {
+    const runtimeId = entry.id.trim();
+    if (!isCatalogModel(runtimeId) || unscopedSeenRuntimeIds.has(runtimeId)) continue;
+    unscopedSeenRuntimeIds.add(runtimeId);
+    unscopedEntries.push(entry);
+    added = true;
+  }
+  if (added) {
+    rebuildAllModels();
+  }
+}
+
+/**
+ * Replaces an account's discovered catalog entries. An empty list preserves the
+ * account's previous catalog (or leaves an unrefreshed account as `"unknown"`).
+ */
+export function applyAccountCatalog(accountId: string, entries: readonly CatalogEntry[]): void {
+  if (entries.length === 0) return;
+  accountCatalogs.set(accountId, [...entries]);
+  rebuildAllModels();
+}
+
+/** Removes an account's catalog and any runtime denials recorded for it. */
+export function removeAccountCatalog(accountId: string): void {
+  const hadCatalog = accountCatalogs.delete(accountId);
+  deniedModels.delete(accountId);
+  if (hadCatalog) {
+    rebuildAllModels();
+  }
+}
+
+/** Records a temporary runtime denial for `(accountId, runtimeModel)` until `expiresAt`. */
+export function denyModel(accountId: string, runtimeModel: string, expiresAt: number): void {
+  const modelId = runtimeModel.trim();
+  let accountDenials = deniedModels.get(accountId);
+  if (!accountDenials) {
+    accountDenials = new Map<string, number>();
+    deniedModels.set(accountId, accountDenials);
+  }
+  accountDenials.set(modelId, expiresAt);
+}
+
+/** Clears all runtime denials recorded for `accountId`. */
+export function clearDeniedModels(accountId: string): void {
+  deniedModels.delete(accountId);
+}
+
+/**
+ * Checks whether `(accountId, runtimeModel)` has an active runtime denial at `now`,
+ * lazily pruning expired entries (`expiresAt <= now`).
+ */
+function isRuntimeDenied(accountId: string, runtimeModel: string, now: number): boolean {
+  const modelId = runtimeModel.trim();
+  const accountDenials = deniedModels.get(accountId);
+  if (!accountDenials) return false;
+  const expiresAt = accountDenials.get(modelId);
+  if (expiresAt === undefined) return false;
+  if (expiresAt > now) return true;
+  accountDenials.delete(modelId);
+  if (accountDenials.size === 0) {
+    deniedModels.delete(accountId);
+  }
+  return false;
+}
+
+/**
+ * Checks whether `accountId` can serve `runtimeModel` at timestamp `now`.
+ * Active denials override catalog confirmation and expired denials (`expiresAt <= now`)
+ * are pruned lazily to restore the underlying catalog access state.
+ */
+export function getModelAccess(
+  accountId: string,
+  runtimeModel: string,
+  now: number = Date.now(),
+): ModelAccess {
+  const modelId = runtimeModel.trim();
+  if (isRuntimeDenied(accountId, modelId, now)) return "denied";
+
+  const entries = accountCatalogs.get(accountId);
+  if (entries === undefined) return "unknown";
+
+  return entries.some((entry) => {
+    const id = entry.id.trim();
+    return isCatalogModel(id) && id === modelId;
+  })
+    ? "confirmed"
+    : "denied";
+}
+
+export function getPublicModels(
+  activeAccountIds?: ReadonlySet<string>,
+  now: number = Date.now(),
+): readonly CatalogModel[] {
+  if (activeAccountIds === undefined) {
+    return [...allModels.values()];
+  }
+
+  const entries: CatalogEntry[] = [...unscopedEntries];
+  for (const accountId of activeAccountIds) {
+    const accountEntries = accountCatalogs.get(accountId);
+    if (accountEntries) {
+      entries.push(...accountEntries);
+    }
+  }
+
+  const models = [...buildModels(entries).values()];
+  if (activeAccountIds.size === 0) return models;
+
+  const ids = [...activeAccountIds];
+  return models.filter((model) =>
+    model.variants.some((variant) => {
+      const isUnscoped = unscopedSeenRuntimeIds.has(variant.runtimeId);
+      return ids.some((id) =>
+        isUnscoped
+          ? !isRuntimeDenied(id, variant.runtimeId, now)
+          : getModelAccess(id, variant.runtimeId, now) !== "denied",
+      );
+    }),
+  );
 }
 
 function findVariant(runtimeId: string): CatalogVariant | undefined {
-  for (const model of registry.values()) {
-    const found = model.variants.find((variant) => variant.runtimeId === runtimeId);
-    if (found) return found;
-  }
-  return undefined;
+  return allVariantsIndex.get(runtimeId);
 }
 
 /**
@@ -215,8 +376,16 @@ function findVariant(runtimeId: string): CatalogVariant | undefined {
  * lexicographically first id. A group with one variant returns it for every effort, which
  * is what makes `claude-opus-4-6` reach `claude-opus-4-6-thinking`.
  */
-export function resolveRuntimeModel(publicId: string, effort: ReasoningEffort): string {
-  const model = registry.get(publicId);
+export function resolveRuntimeModel(
+  publicId: string,
+  effort: ReasoningEffort,
+  activeAccountIds?: ReadonlySet<string>,
+  now?: number,
+): string {
+  const model =
+    activeAccountIds === undefined
+      ? allModels.get(publicId)
+      : getPublicModels(activeAccountIds, now).find((candidate) => candidate.id === publicId);
   if (!model || model.variants.length === 0) return publicId;
   const [only] = model.variants;
   if (model.variants.length === 1 && only) return only.runtimeId;
@@ -325,5 +494,10 @@ export function getSupportedEfforts(model: CatalogModel): string[] | undefined {
 }
 
 export function resetRegistryForTests(): void {
-  registry = new Map<string, CatalogModel>();
+  unscopedEntries = [];
+  unscopedSeenRuntimeIds.clear();
+  accountCatalogs = new Map<string, CatalogEntry[]>();
+  deniedModels = new Map<string, Map<string, number>>();
+  allModels = new Map<string, CatalogModel>();
+  allVariantsIndex = new Map<string, CatalogVariant>();
 }

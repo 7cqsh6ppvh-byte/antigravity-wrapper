@@ -79,8 +79,9 @@ curl -s http://127.0.0.1:3000/v1/chat/completions \
   }'
 ```
 
-With an empty pool it answers `503` and names the reason — that is the expected state
-before you register an account, not a misconfiguration.
+With an empty pool it answers `404` (`model_not_found`) because no active account has
+populated the model catalog yet — that is the expected state before you register an
+account, not a misconfiguration.
 
 > **`Authorization: Bearer <API_KEY>` is required on every route**, including `/health`
 > and `/admin`. There is no unauthenticated surface, which is why the container's own
@@ -489,7 +490,7 @@ curl -s -X POST http://127.0.0.1:3000/admin/accounts/account-3f2a91bc77de0d14/on
 
 | Answer | `onboarding.status` | Meaning |
 |---|---|---|
-| `200` | `active` | Google assigned the companion project. `account.projectId` is set, `status` is `active`, the account is back in the rotation, and the model catalog was seeded from it. |
+| `200` | `active` | Google assigned the companion project. `account.projectId` is set, `status` is `active`, the account is back in the rotation, prior runtime model denials are cleared, and the model catalog was seeded from it. |
 | `200` | `validation_required` | Google still wants the browser step. The body carries `onboarding.validationUrl` and `onboarding.reason` (`null` when the backend sent none). Complete it and call again. |
 | `502` | `failed` | No endpoint answered, or onboarding exhausted its polls — `onboarding.code` is `no_endpoint` or `no_project`. The account stays registered; retry later. |
 | `404` | — | Unknown account id. |
@@ -605,10 +606,16 @@ curl -s -X PATCH http://127.0.0.1:3000/admin/accounts/account-3f2a91bc77de0d14 \
 
 Both fields are optional and independent; send one or both. An unknown id returns `404`.
 
+Negative priorities work in reverse to keep an account in reserve. Setting `{"priority": -1}`
+on an account that holds exclusive models keeps shared models on `priority: 0` accounts while
+exclusive models still route directly to it regardless of pool size (`MAX_FAILOVER_ATTEMPTS`),
+because accounts without access to the resolved model are filtered out before priority ranking.
+
 ### Refresh one account's quota
 
-Forces a token refresh if needed, re-reads the catalog, and rewrites that account's
-quota snapshot:
+Forces a token refresh if needed, re-reads the catalog, clears any temporary runtime model
+denials (`404` / `403 license`) for that account, and rewrites its quota snapshot (automatic
+background refreshes keep active runtime denials in place until `MODELS_TTL_MS` expires):
 
 ```bash
 curl -s -X POST http://127.0.0.1:3000/admin/accounts/account-3f2a91bc77de0d14/refresh \
@@ -651,12 +658,13 @@ curl -s -X POST http://127.0.0.1:3000/admin/accounts/account-3f2a91bc77de0d14/re
 }
 ```
 
-A served probe clears the block (`status: active`, `statusKind: null`) **and re-enables the
-account**, because a disabled account makes no request and therefore cannot have gained the
-block while parked: the pair `disabled + tos_blocked` only comes from "the upstream blocked
-it, then I parked it". A repeated refusal reapplies the block, with the appeal link in
-`lastError`, and leaves `enabled` where it was. The probe never throws for an upstream
-verdict — the verdict is the response.
+A served probe (`probe.ok: true`) clears the block (`status: active`, `statusKind: null`),
+**re-enables the account**, and clears any temporary runtime model denials for it, because
+a disabled account makes no request and therefore cannot have gained the block while parked:
+the pair `disabled + tos_blocked` only comes from "the upstream blocked it, then I parked
+it". A repeated refusal reapplies the block, with the appeal link in `lastError`, leaving
+`enabled` and existing runtime model denials untouched. The probe never throws for an
+upstream verdict — the verdict is the response.
 
 ### Inspect the whole pool's quota
 
@@ -758,7 +766,8 @@ One rule, two contracts:
 
 ### Remove an account
 
-Deletes the account **and** its quota rows:
+Deletes the account, its quota rows, and its in-memory catalog and runtime model denials
+(so any models exclusive to it leave `GET /v1/models` immediately):
 
 ```bash
 curl -s -X DELETE http://127.0.0.1:3000/admin/accounts/account-3f2a91bc77de0d14 \
@@ -769,8 +778,8 @@ curl -s -X DELETE http://127.0.0.1:3000/admin/accounts/account-3f2a91bc77de0d14 
 { "removed": "account-3f2a91bc77de0d14" }
 ```
 
-Removing the last account leaves the pool empty and the chat route answering `503` until
-another is registered.
+Removing the last account leaves `GET /v1/models` empty and chat requests answering `404`
+(`model_not_found`) until another account is registered.
 
 ---
 
@@ -860,11 +869,15 @@ curl -s http://127.0.0.1:3000/v1/models -H "Authorization: Bearer $API_KEY"
 }
 ```
 
-The list is the backend's own catalog, per account and unioned across the pool: a model is
-advertised when any active account reports it, and each id is one the backend can actually
-serve. Nothing is hardcoded, so a model the backend newly offers becomes selectable without a
-release. The registry only ever grows within a run: a model removed from the catalog stays
-advertised until the next restart.
+The list is the backend's own catalog, tracked per account and unioned across active
+(`enabled && status !== "invalid"`) accounts: a model is advertised when any active account
+reports it, and each id is one the backend can actually serve. Nothing is hardcoded, so a
+model the backend newly offers becomes selectable without a release. Each non-empty catalog
+refresh replaces that account's entries (an empty or failed refresh keeps its previous
+entries, while an unrefreshed account stays in an `unknown` access state). Disabling,
+invalidating, or deleting the sole account carrying a model removes it from `/v1/models`
+immediately; re-enabling a disabled account restores its preserved catalog without waiting
+for another upstream fetch.
 
 Three fields come from the catalog rather than from us: `context_length` and `max_model_len`
 from the model's input limit, `max_output_tokens` from its output cap. `display_name` is the
@@ -892,6 +905,29 @@ typo costs you thinking budget rather than an error.
 
 `max_tokens` is clamped to the ceiling the backend accepts for the resolved model, so
 asking for more than the model allows cannot produce a `400`.
+
+### Per-account model access and runtime exclusions
+
+Catalog visibility and request routing both check per-account access for the resolved
+`runtimeModel`:
+
+- **Variant pruning:** `GET /v1/models` hides a public model if every active account either
+  lacks or has runtime-denied all of its variants. While at least one variant remains
+  reachable on an active account, the public model stays listed with its variants intact;
+  requesting an effort whose resolved `runtimeModel` is absent or denied across every active
+  account returns `404` (`model_not_found`) instead of silently downgrading to another variant.
+- **Capable routing first:** Requests only route to active accounts whose discovered catalog
+  includes the resolved `runtimeModel` (`confirmed`) or whose catalog has not been read yet
+  (`unknown`, ranked behind confirmed accounts), before `priority` and `MAX_FAILOVER_ATTEMPTS`
+  apply. See [How load balancing works](#how-load-balancing-works).
+- **Runtime `404` / `403 license` exclusions:** When the upstream rejects
+  `(account, runtimeModel)` with `404` (`model_not_found`) or `403` (`license`), that pair
+  is excluded for `MODELS_TTL_MS` (default 4 hours) without changing the account's `status`,
+  `enabled` flag, or cooldowns. Request payload errors (`400`) never record an exclusion.
+  Exclusions expire after `MODELS_TTL_MS` or are cleared early by
+  `POST /admin/accounts/:id/refresh`, `POST /admin/accounts/:id/recheck` (when
+  `probe.ok` is `true`), or `POST /admin/accounts/:id/onboard` (when onboarding finishes
+  `active`).
 
 ---
 
@@ -1064,7 +1100,7 @@ curl -s http://127.0.0.1:3000/v1/images/generations \
 - **Delivery Formats (`response_format`):**
   - `"b64_json"` (default): Returns base64 JPEG data directly in `data[].b64_json`.
   - `"url"`: Returns an RFC 2397 Data URI in `data[].url` (`data:image/jpeg;base64,...`), providing instant preview and download compatibility in web UIs without external S3/GCS hosting.
-- **Account Pool & Failover:** Image generation participates in pool load balancing against the Gemini quota bucket (`gemini-5h` / `gemini-weekly`) with automatic failover across accounts on HTTP 429/5xx. A failure benches the `gemini-` family only, never the whole account, and a `429` with no reset hint belongs to the request: it fails over without cooling anything (see [Cooldowns are per (account, scope, kind)](#how-load-balancing-works)).
+- **Account Pool & Failover:** Image generation participates in pool load balancing against the Gemini quota bucket (`gemini-5h` / `gemini-weekly`) and follows the same per-account model access and runtime exclusion rules for `gemini-3.1-flash-image`: only accounts whose catalog includes `gemini-3.1-flash-image` (or unrefreshed accounts, ranked behind confirmed ones) are selected, and upstream `404` / `403 license` rejections exclude `(account, "gemini-3.1-flash-image")` for `MODELS_TTL_MS` without changing account status or cooldowns. Automatic failover walks capable accounts on HTTP 429/5xx and per-account `404`/`403 license` rejections; a quota or throttle failure benches the `gemini-` family only, never the whole account, and a `429` with no reset hint belongs to the request so it fails over without cooling anything (see [Cooldowns are per (account, scope, kind)](#how-load-balancing-works)). When no candidate is eligible to call upstream, the route answers `404` (`model_not_found`) if active accounts lack or denied `gemini-3.1-flash-image`, `429` (`rate_limit_error`) if capable accounts exist but are all cooling or out of quota, and `400` (`invalid_request_error`) if the active pool is empty.
 - **Safety Handling:** When a prompt violates upstream content policies, the service immediately returns HTTP 400 `invalid_request_error` with `code: "content_policy_violation"` without burning pool quota or failing over to subsequent accounts.
 
 ### Using with the OpenAI Python SDK
@@ -1114,7 +1150,7 @@ is embedded in the code.
 | `STREAM_HEADER_TIMEOUT_MS` | `180000` | Deadline for the stream's response headers |
 | `STREAM_STALL_TIMEOUT_MS` | `120000` | Deadline for silence mid-stream |
 | `QUOTA_REFRESH_TTL_MS` | `300000` | Quota snapshot TTL |
-| `MODELS_TTL_MS` | `14400000` | Model catalog TTL |
+| `MODELS_TTL_MS` | `14400000` | Model catalog refresh interval and per-account runtime model exclusion TTL (4 hours) |
 | `COOLDOWN_TRANSIENT_MS` | `60000` | Default cooldown for a throttle the backend did not time |
 | `COOLDOWN_QUOTA_MS` | `300000` | Default cooldown for a quota wall that named no reset time |
 | `LOAD_BALANCE_STRATEGY` | `pace-deficit` | Account ranking strategy within each priority tier |
@@ -1169,12 +1205,21 @@ through `redact()`, so tokens cannot reach a log line.
 Account selection happens **before** the stream starts, as a pure function over a snapshot
 of the pool. Eligibility and priority are orthogonal to the ranking strategy:
 
-1. **Filter** — keep only accounts that are `enabled`, not `invalid`, and not waiting on an
-   active cooldown for the requested model family (see below).
-2. **Priority overrides all of it** — an explicit `priority` sorts ahead of any strategy
-   score: the highest level is tried first, and the configured strategy only orders accounts
-   within one level. This is how you place an account whose quota cannot be measured.
-3. **Strategy within a priority** — `LOAD_BALANCE_STRATEGY` selects how eligible accounts
+1. **Filter** — keep only accounts that have a `projectId`, are `enabled`, are not
+   `invalid`, have positive, unknown, or expired-zero quota for the requested family, are not
+   waiting on an active cooldown for `*` or the requested model family (see below), and are
+   not `"denied"` for the resolved `runtimeModel` (absent from a discovered catalog or
+   excluded by a runtime `404` / `403 license` rejection).
+2. **Partition by catalog confirmation** — confirmed accounts (whose catalog includes the
+   resolved `runtimeModel`) always precede unrefreshed accounts (`unknown`, whose catalog has
+   not been read yet) before `priority` or any ranking strategy runs.
+3. **Priority within each partition** — within each partition (`confirmed`, then `unknown`),
+   explicit `priority` sorts highest-first ahead of any strategy score. This is how you promote
+   an account whose quota cannot be measured, or reserve an account that holds exclusive models
+   by setting `priority: -1`: shared models stay on `priority: 0` accounts while exclusive
+   models still route directly to it regardless of pool size (`MAX_FAILOVER_ATTEMPTS`),
+   because accounts lacking the resolved `runtimeModel` were already filtered out in step 1.
+4. **Strategy within a priority** — `LOAD_BALANCE_STRATEGY` selects how eligible accounts
    inside each priority tier are ranked:
    - `pace-deficit` *(default)* — accounts with measured, positive quota and at least one
      normalizable window rank by **pace score**: the **minimum deficit across the requested
@@ -1194,8 +1239,9 @@ of the pool. Eligibility and priority are orthogonal to the ranking strategy:
      accounts sorted by `id`.
    - `weighted-random` — weighted sampling without replacement using remaining quota as
      weight (`0.1` fallback for unknown or expired-zero quota).
-4. **Failover ceiling** — `MAX_FAILOVER_ATTEMPTS` (default `3`) caps how many candidates
-   are tried per request in both chat turns and image generation.
+5. **Failover ceiling** — `MAX_FAILOVER_ATTEMPTS` (default `3`) caps how many surviving
+   capable candidates are tried per request in both chat turns and image generation; excluded
+   accounts do not consume attempts.
 
 **Cooldowns are per (account, scope, kind).** A cooldown is not a flag on the account: it
 is a row saying *which* family is waiting, *why*, and *until when*.
@@ -1225,9 +1271,10 @@ widest active cooldown; the table is the source of truth. `GET /admin/accounts` 
 the rows themselves under `cooldowns`, each with its scope, kind, `until` and `resetsIn`.
 
 **The single-eligible-account exception.** When no account can serve a family, the selector
-admits the ones excluded *only* by an active throttle (never by a quota wall, never with
-another disqualification) — a 30 s wait may already be over, and a lone candidate is better
-than an exhausted pool. `orderFor` logs `cooldowns relaxed` at `debug` when it happens.
+admits the ones excluded *only* by an active throttle (never by a quota wall, denied model
+access, or another disqualification) — a 30 s wait may already be over, and a lone candidate
+is better than an exhausted pool. `orderFor` logs `cooldowns relaxed` at `debug` when it
+happens.
 
 **An unattributed `429` does neither, and is not retried on the same account.** Throttling
 that carries no wall signal — pressure on the backend, not an exhausted quota — leaves the
@@ -1242,16 +1289,23 @@ upstream calls and a `pool out of quota` the client then retried.
 **Failover only before the first byte.** The selector returns the whole ordered list and
 the transport walks it. While nothing has been written to the client, a recoverable
 failure (`429`, `401` after a refresh attempt, `5xx`, timeout) simply moves to the next
-account, and the failed account's state is updated so the next request skips it. A `400`
-does **not** trigger failover — it is the caller's request that is wrong, and another
-account cannot fix it. When every candidate is exhausted the answer depends on why they
-failed: if all of them hit a quota or rate-limit wall, or the pool was empty, the status is
-`400` (a retryable `5xx` kept the client re-issuing in a loop); a mixed or server-side
-failure keeps `503`. Either way the body carries each account's reason, with no token in
-the message.
+account, and the failed account's state is updated so the next request skips it. When every
+candidate is exhausted the answer depends on why they failed: if all of them hit a quota or
+rate-limit wall, or every capable account is cooling (measured only across accounts not
+excluded for that model), chat returns `400` (a retryable `5xx` kept the client re-issuing in
+a loop); a mixed or server-side failure keeps `503`. Either way the body carries each
+account's reason, with no token in the message.
 
-A model the backend does not have is reported as `404` naming that model, not as a pool
-failure: the request itself is wrong, so it is not retried across accounts or endpoints.
+A model absent from the active catalog union, or whose resolved `runtimeModel` is absent or
+runtime-denied across every active account, is rejected immediately with `404`
+(`model_not_found`) without touching upstream. When an upstream attempt returns `404`
+(`model_not_found`) or `403` (`license`) — for example on an unrefreshed account — endpoint
+fallback stops on that account, `(account, runtimeModel)` is excluded for `MODELS_TTL_MS`
+(4 hours) without changing account status or cooldowns, and failover moves to the next
+capable account. If every tried account answers with the same definitive error, that error
+is returned rather than a pool failure, and subsequent requests skip the excluded accounts
+(returning `404` `model_not_found` directly once none remain). Payload errors (`400`
+`client_error`) never record an exclusion.
 
 ---
 

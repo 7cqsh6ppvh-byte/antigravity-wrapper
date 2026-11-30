@@ -87,6 +87,7 @@ function service(accounts: AccountSnapshot[]): AccountService {
     markUsed: vi.fn(),
     applyFailure: vi.fn(),
     clearCooldown: vi.fn(),
+    denyModel: vi.fn(),
     // The runner fires a best-effort quota refresh after a 429 (spec §9.3).
     refreshQuota: vi.fn(async () => undefined),
   } as unknown as AccountService;
@@ -453,6 +454,57 @@ describe("TurnRunner", () => {
     // 404 that names the model, never a pool failure (spec D10).
     expect(error.kind).toBe("model_not_found");
     expect(error).not.toBeInstanceOf(AllAccountsFailedError);
+    expect(accounts.applyFailure).not.toHaveBeenCalled();
+  });
+
+  it("records a runtime model denial on 404 model_not_found without calling applyFailure", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+      return auth.includes("tok-a1")
+        ? new Response('{"error":{"message":"Requested entity was not found."}}', { status: 404 })
+        : sse(TEXT_SSE);
+    }) as unknown as typeof fetch;
+    const accounts = service([snapshot("a1"), snapshot("a2")]);
+    const runner = new TurnRunner({ accounts, fetchImpl });
+
+    const { accountId } = await runner.run(BASE);
+
+    expect(accountId).toBe("a2");
+    expect(accounts.denyModel).toHaveBeenCalledTimes(1);
+    expect(accounts.denyModel).toHaveBeenCalledWith("a1", BASE.runtimeModel);
+    expect(accounts.applyFailure).not.toHaveBeenCalled();
+  });
+
+  it("records a runtime model denial on 403 license without calling applyFailure", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? "");
+      return auth.includes("tok-a1")
+        ? new Response(
+            '{"error":{"message":"User does not have a valid license of this product."}}',
+            { status: 403 },
+          )
+        : sse(TEXT_SSE);
+    }) as unknown as typeof fetch;
+    const accounts = service([snapshot("a1"), snapshot("a2")]);
+    const runner = new TurnRunner({ accounts, fetchImpl });
+
+    const { accountId } = await runner.run(BASE);
+
+    expect(accountId).toBe("a2");
+    expect(accounts.denyModel).toHaveBeenCalledTimes(1);
+    expect(accounts.denyModel).toHaveBeenCalledWith("a1", BASE.runtimeModel);
+    expect(accounts.applyFailure).not.toHaveBeenCalled();
+  });
+
+  it("does not record a runtime model denial on 400 client_error", async () => {
+    const fetchImpl = vi.fn(
+      async () => new Response('{"error":{"message":"Invalid JSON payload"}}', { status: 400 }),
+    ) as unknown as typeof fetch;
+    const accounts = service([snapshot("a1"), snapshot("a2")]);
+    const runner = new TurnRunner({ accounts, fetchImpl });
+
+    await expect(runner.run(BASE)).rejects.toMatchObject({ kind: "client_error", status: 400 });
+    expect(accounts.denyModel).not.toHaveBeenCalled();
     expect(accounts.applyFailure).not.toHaveBeenCalled();
   });
 

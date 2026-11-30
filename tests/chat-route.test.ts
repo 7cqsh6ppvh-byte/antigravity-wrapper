@@ -3,7 +3,13 @@ import http from "node:http";
 import type { FastifyInstance, FastifyServerOptions } from "fastify";
 import { buildServer } from "../src/server.js";
 import { AccountStore } from "../src/lib/accounts/store.js";
-import { applyCatalog, resetRegistryForTests } from "../src/config/models.js";
+import {
+  applyAccountCatalog,
+  applyCatalog,
+  denyModel,
+  resetRegistryForTests,
+  type CatalogEntry,
+} from "../src/config/models.js";
 import { CATALOG } from "./fixtures/catalog.js";
 import { TOS_APPEAL_URL, TOS_VIOLATION_BODY } from "./fixtures/tos.js";
 import { resetConversationRegistryForTests } from "../src/lib/chat/identity.js";
@@ -1486,6 +1492,375 @@ describe("reasoning_content on the OpenAI surface", () => {
     const body = response.json();
     expect(body.choices[0].message.content).toBe("Here is the answer.");
     expect(body.choices[0].message.reasoning_content).toBe("Let me think.");
+  });
+});
+
+function makeEntry(id: string, displayName: string): CatalogEntry {
+  return {
+    id,
+    displayName,
+    maxTokens: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    thinkingBudget: -1,
+  };
+}
+
+function seedToken(id: string, priority = 0) {
+  store.upsertAccount({
+    id,
+    email: `${id}@x.com`,
+    refreshToken: `r-${id}`,
+    accessToken: `tok-${id}`,
+    accessExpiresAt: Date.now() + 3_600_000,
+    projectId: "aicode-consumers",
+  });
+  if (priority !== 0) store.setPriority(id, priority);
+}
+
+describe("per-account model access on POST /v1/chat/completions", () => {
+  it("routes directly to a low-priority entitled account on attempt #1 and across mid-conversation model switches", async () => {
+    resetRegistryForTests();
+    seedToken("a1", 5);
+    seedToken("a2");
+    seedToken("a3");
+    seedToken("a4");
+    seedToken("a5", -1);
+
+    for (const id of ["a1", "a2", "a3", "a4"]) {
+      applyAccountCatalog(id, [makeEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)")]);
+    }
+    applyAccountCatalog("a5", [
+      makeEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+      makeEntry("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+    ]);
+
+    const authHeaders: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      authHeaders.push(headers.Authorization ?? "");
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(TEXT_SSE));
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as unknown as typeof fetch;
+
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    // Standalone request for gemini-4-neon reaches a5 on attempt #1.
+    const solo = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-neon",
+        messages: [{ role: "user", content: "solo neon" }],
+      },
+    });
+    expect(solo.statusCode).toBe(200);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(authHeaders).toEqual(["Bearer tok-a5"]);
+
+    // Mid-conversation switch: Turn 1 on hydrogen pins conversation to a1; Turn 2 on neon routes to a5.
+    authHeaders.length = 0;
+    const turn1 = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-hydrogen",
+        messages: [{ role: "user", content: "start conversation" }],
+      },
+    });
+    expect(turn1.statusCode).toBe(200);
+    expect(authHeaders).toEqual(["Bearer tok-a1"]);
+
+    const turn2 = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-neon",
+        messages: [
+          { role: "user", content: "start conversation" },
+          { role: "assistant", content: "ola" },
+          { role: "user", content: "now use neon" },
+        ],
+      },
+    });
+    expect(turn2.statusCode).toBe(200);
+    expect(authHeaders).toEqual(["Bearer tok-a1", "Bearer tok-a5"]);
+  });
+
+  it("answers 404 model_not_found when the sole account offering the model is disabled", async () => {
+    resetRegistryForTests();
+    seedToken("a1");
+    seedToken("a5", -1);
+    applyAccountCatalog("a1", [makeEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)")]);
+    applyAccountCatalog("a5", [makeEntry("gemini-4-neon-medium", "Gemini 4 Neon (Medium)")]);
+
+    const fetchImpl = fetchOk();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const disable = await app.inject({
+      method: "PATCH",
+      url: "/admin/accounts/a5",
+      headers: auth,
+      payload: { enabled: false },
+    });
+    expect(disable.statusCode).toBe(200);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: { model: "gemini-4-neon", messages: [{ role: "user", content: "oi" }] },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(response.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("answers 404 on first runtime rejection and 404 model_not_found (never 400) on repeat requests", async () => {
+    resetRegistryForTests();
+    seedToken("a1");
+    seedToken("a2");
+
+    let upstreamCalls = 0;
+    const fetchImpl = vi.fn(async (url: string | URL) => {
+      const href = String(url);
+      if (href.includes("fetchAvailableModels")) {
+        return new Response(
+          JSON.stringify({
+            models: {
+              "gemini-4-neon-medium": {
+                displayName: "Gemini 4 Neon (Medium)",
+                maxTokens: 1_048_576,
+                maxOutputTokens: 65_536,
+                supportsThinking: true,
+                thinkingBudget: -1,
+              },
+            },
+          }),
+        );
+      }
+      if (href.includes("loadCodeAssist")) {
+        return new Response(
+          JSON.stringify({ cloudaicompanionProject: "aicode-consumers", paidTier: { id: "g1-pro-tier", name: "Pro" } }),
+        );
+      }
+      if (href.includes("retrieveUserQuotaSummary")) {
+        return new Response(JSON.stringify({ groups: [] }));
+      }
+      upstreamCalls++;
+      return new Response('{"error":{"message":"Requested entity was not found."}}', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+    expect((await app.inject({ method: "POST", url: "/admin/accounts/a1/refresh", headers: auth })).statusCode).toBe(200);
+    expect((await app.inject({ method: "POST", url: "/admin/accounts/a2/refresh", headers: auth })).statusCode).toBe(200);
+
+    const first = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: { model: "gemini-4-neon", messages: [{ role: "user", content: "oi" }] },
+    });
+    expect(first.statusCode).toBe(404);
+    expect(first.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(upstreamCalls).toBe(2);
+
+    const second = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: { model: "gemini-4-neon", messages: [{ role: "user", content: "oi again" }] },
+    });
+    expect(second.statusCode).toBe(404);
+    expect(second.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(second.json().error.message).not.toMatch(/no account in the pool/i);
+    expect(upstreamCalls).toBe(2);
+  });
+
+  it("keeps /v1/models advertising a model when -low stays valid while returning 404 for a denied -high variant", async () => {
+    resetRegistryForTests();
+    seedToken("a1");
+    seedToken("a2");
+    applyAccountCatalog("a1", [
+      makeEntry("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+      makeEntry("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ]);
+    applyAccountCatalog("a2", [
+      makeEntry("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+      makeEntry("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ]);
+
+    denyModel("a1", "gemini-4-hydrogen-high", Date.now() + 60_000);
+    denyModel("a2", "gemini-4-hydrogen-high", Date.now() + 60_000);
+
+    const fetchImpl = fetchOk();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const modelsRes = await app.inject({ method: "GET", url: "/v1/models", headers: auth });
+    expect(modelsRes.statusCode).toBe(200);
+    expect((modelsRes.json().data as Array<{ id: string }>).map((m) => m.id)).toContain("gemini-4-hydrogen");
+
+    const highRes = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-hydrogen",
+        reasoning_effort: "high",
+        messages: [{ role: "user", content: "oi" }],
+      },
+    });
+    expect(highRes.statusCode).toBe(404);
+    expect(highRes.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // Non-denied -low effort still succeeds without silent downgrade of high.
+    const lowRes = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-hydrogen",
+        reasoning_effort: "low",
+        messages: [{ role: "user", content: "oi" }],
+      },
+    });
+    expect(lowRes.statusCode).toBe(200);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the reset phrase from capable accounts only (~2h), ignoring an unrelated account's 30s 3p- cooldown", async () => {
+    resetRegistryForTests();
+    seedToken("a1");
+    seedToken("a5");
+    applyAccountCatalog("a1", [makeEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)")]);
+    applyAccountCatalog("a5", [makeEntry("gemini-4-neon-medium", "Gemini 4 Neon (Medium)")]);
+
+    const now = Date.now();
+    store.recordFailure("a5", {
+      scope: "gemini-",
+      kind: "quota",
+      until: now + 2 * 3_600_000 + 30_000,
+      reason: "quota wall",
+    });
+    store.recordFailure("a1", {
+      scope: "3p-",
+      kind: "transient_rate_limit",
+      until: now + 30_000,
+      reason: "short 3p throttle",
+    });
+
+    const fetchImpl = fetchOk();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: { model: "gemini-4-neon", messages: [{ role: "user", content: "oi" }] },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.message).toMatch(/~2h/i);
+    expect(response.json().error.message).not.toMatch(/~now|~30s/i);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 model_not_found with stream: true when all active accounts runtime-deny the requested variant", async () => {
+    resetRegistryForTests();
+    seedToken("a1");
+    seedToken("a2");
+    applyAccountCatalog("a1", [
+      makeEntry("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+      makeEntry("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ]);
+    applyAccountCatalog("a2", [
+      makeEntry("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+      makeEntry("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+    ]);
+
+    denyModel("a1", "gemini-4-hydrogen-high", Date.now() + 60_000);
+    denyModel("a2", "gemini-4-hydrogen-high", Date.now() + 60_000);
+
+    const fetchImpl = fetchOk();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-hydrogen",
+        reasoning_effort: "high",
+        stream: true,
+        messages: [{ role: "user", content: "oi" }],
+      },
+    });
+    expect(response.statusCode).toBe(404);
+    expect(response.json().error).toMatchObject({
+      type: "invalid_request_error",
+      code: "model_not_found",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("reports the scoped poolSummary reset phrase (~2h) on stream: true when capable accounts are cooling", async () => {
+    resetRegistryForTests();
+    seedToken("a1");
+    seedToken("a5");
+    applyAccountCatalog("a1", [makeEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)")]);
+    applyAccountCatalog("a5", [makeEntry("gemini-4-neon-medium", "Gemini 4 Neon (Medium)")]);
+
+    const now = Date.now();
+    store.recordFailure("a5", {
+      scope: "gemini-",
+      kind: "quota",
+      until: now + 2 * 3_600_000 + 30_000,
+      reason: "quota wall",
+    });
+    store.recordFailure("a1", {
+      scope: "3p-",
+      kind: "transient_rate_limit",
+      until: now + 30_000,
+      reason: "short 3p throttle",
+    });
+
+    const fetchImpl = fetchOk();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-4-neon",
+        stream: true,
+        messages: [{ role: "user", content: "oi" }],
+      },
+    });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.message).toMatch(/~2h/i);
+    expect(response.json().error.message).not.toMatch(/~now|~30s/i);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

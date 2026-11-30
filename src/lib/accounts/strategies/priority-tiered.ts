@@ -18,6 +18,11 @@ export class PriorityTieredStrategy implements LoadBalanceStrategy {
     }
     return [...byPriority.keys()]
       .sort((left, right) => right - left)
-      .flatMap((priority) => this.inner.rank(byPriority.get(priority) ?? [], ctx));
+      .flatMap((priority) =>
+        this.inner.rank(byPriority.get(priority) ?? [], {
+          ...ctx,
+          cursorScope: ctx.cursorScope ? `${ctx.cursorScope}:p${priority}` : `p${priority}`,
+        }),
+      );
   }
 }

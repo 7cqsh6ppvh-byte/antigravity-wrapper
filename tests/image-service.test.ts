@@ -439,4 +439,206 @@ describe("ImageService", () => {
       "gemini-3.1-flash-image",
     );
   });
+
+  it("calls denyModel on 404 model_not_found and fails over when a second account succeeds", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        text: async () => '{"error":{"message":"Requested entity was not found."}}',
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          response: {
+            candidates: [
+              { content: { parts: [{ inlineData: { mimeType: "image/jpeg", data: "acc2-404-recovery" } }] } },
+            ],
+          },
+        }),
+      });
+
+    const mockAccountService = {
+      orderFor: vi.fn().mockResolvedValue([
+        { id: "acc-1", email: "user1@test.com" },
+        { id: "acc-2", email: "user2@test.com" },
+      ]),
+      ensureFresh: vi.fn().mockImplementation((acc: { id: string }) => ({
+        id: acc.id,
+        accessToken: `token-${acc.id}`,
+        projectId: "aicode-consumers",
+      })),
+      markUsed: vi.fn(),
+      applyFailure: vi.fn(),
+      clearCooldown: vi.fn(),
+      denyModel: vi.fn(),
+    };
+
+    const service = new ImageService({
+      accountService: mockAccountService as any,
+      fetchImpl: mockFetch as any,
+    });
+
+    const result = await service.generate("A skyline", {});
+    expect(result[0]?.b64Json).toBe("acc2-404-recovery");
+    expect(mockAccountService.denyModel).toHaveBeenCalledTimes(1);
+    expect(mockAccountService.denyModel).toHaveBeenCalledWith("acc-1", "gemini-3.1-flash-image");
+    expect(mockAccountService.applyFailure).not.toHaveBeenCalled();
+    expect(mockAccountService.markUsed).toHaveBeenCalledWith("acc-2");
+  });
+
+  it("calls denyModel on 403 license and rethrows UpstreamError when every account agrees", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 403,
+      text: async () => '{"error":{"message":"User does not have a valid license of this product."}}',
+    });
+
+    const mockAccountService = {
+      orderFor: vi.fn().mockResolvedValue([
+        { id: "acc-1", email: "user1@test.com" },
+        { id: "acc-2", email: "user2@test.com" },
+      ]),
+      ensureFresh: vi.fn().mockImplementation((acc: { id: string }) => ({
+        id: acc.id,
+        accessToken: `token-${acc.id}`,
+        projectId: "aicode-consumers",
+      })),
+      markUsed: vi.fn(),
+      applyFailure: vi.fn(),
+      denyModel: vi.fn(),
+    };
+
+    const service = new ImageService({
+      accountService: mockAccountService as any,
+      fetchImpl: mockFetch as any,
+    });
+
+    const error = await service.generate("A forest", {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UpstreamError);
+    expect(error).not.toBeInstanceOf(AllAccountsFailedError);
+    expect(error).toMatchObject({ kind: "license", status: 403 });
+    expect(mockAccountService.denyModel).toHaveBeenCalledTimes(2);
+    expect(mockAccountService.denyModel).toHaveBeenNthCalledWith(1, "acc-1", "gemini-3.1-flash-image");
+    expect(mockAccountService.denyModel).toHaveBeenNthCalledWith(2, "acc-2", "gemini-3.1-flash-image");
+    expect(mockAccountService.applyFailure).not.toHaveBeenCalled();
+  });
+
+  it("rethrows UpstreamError 404 directly instead of AllAccountsFailedError when every account returns 404", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      text: async () => '{"error":{"message":"Requested entity was not found."}}',
+    });
+
+    const mockAccountService = {
+      orderFor: vi.fn().mockResolvedValue([
+        { id: "acc-1", email: "user1@test.com" },
+        { id: "acc-2", email: "user2@test.com" },
+      ]),
+      ensureFresh: vi.fn().mockImplementation((acc: { id: string }) => ({
+        id: acc.id,
+        accessToken: `token-${acc.id}`,
+        projectId: "aicode-consumers",
+      })),
+      applyFailure: vi.fn(),
+      denyModel: vi.fn(),
+    };
+
+    const service = new ImageService({
+      accountService: mockAccountService as any,
+      fetchImpl: mockFetch as any,
+    });
+
+    const error = await service.generate("An ocean", {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UpstreamError);
+    expect(error).not.toBeInstanceOf(AllAccountsFailedError);
+    expect(error).toMatchObject({ kind: "model_not_found", status: 404 });
+    expect(mockAccountService.denyModel).toHaveBeenCalledTimes(2);
+    expect(mockAccountService.denyModel).toHaveBeenNthCalledWith(1, "acc-1", "gemini-3.1-flash-image");
+    expect(mockAccountService.denyModel).toHaveBeenNthCalledWith(2, "acc-2", "gemini-3.1-flash-image");
+    expect(mockAccountService.applyFailure).not.toHaveBeenCalled();
+  });
+
+  it("does not call denyModel or applyFailure on 400 client_error", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      text: async () => '{"error":{"message":"Invalid argument in request payload"}}',
+    });
+
+    const mockAccountService = {
+      orderFor: vi.fn().mockResolvedValue([
+        { id: "acc-1", email: "user1@test.com" },
+        { id: "acc-2", email: "user2@test.com" },
+      ]),
+      ensureFresh: vi.fn().mockImplementation((acc: { id: string }) => ({
+        id: acc.id,
+        accessToken: `token-${acc.id}`,
+        projectId: "aicode-consumers",
+      })),
+      applyFailure: vi.fn(),
+      denyModel: vi.fn(),
+    };
+
+    const service = new ImageService({
+      accountService: mockAccountService as any,
+      fetchImpl: mockFetch as any,
+    });
+
+    const error = await service.generate("A river", {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(UpstreamError);
+    expect(error).not.toBeInstanceOf(AllAccountsFailedError);
+    expect(error).toMatchObject({ kind: "client_error", status: 400 });
+    expect(mockAccountService.denyModel).not.toHaveBeenCalled();
+    expect(mockAccountService.applyFailure).not.toHaveBeenCalled();
+  });
+
+  it("throws AllAccountsFailedError when accounts disagree between 404 and 429", async () => {
+    const mockFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        text: async () => '{"error":{"message":"Requested entity was not found."}}',
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        text: async () => "Quota exceeded",
+      });
+
+    const mockAccountService = {
+      orderFor: vi.fn().mockResolvedValue([
+        { id: "acc-1", email: "user1@test.com" },
+        { id: "acc-2", email: "user2@test.com" },
+      ]),
+      ensureFresh: vi.fn().mockImplementation((acc: { id: string }) => ({
+        id: acc.id,
+        accessToken: `token-${acc.id}`,
+        projectId: "aicode-consumers",
+      })),
+      applyFailure: vi.fn(),
+      denyModel: vi.fn(),
+    };
+
+    const service = new ImageService({
+      accountService: mockAccountService as any,
+      fetchImpl: mockFetch as any,
+    });
+
+    const error = await service.generate("A canyon", {}).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(AllAccountsFailedError);
+    expect((error as AllAccountsFailedError).failures).toHaveLength(2);
+    expect(mockAccountService.denyModel).toHaveBeenCalledTimes(1);
+    expect(mockAccountService.denyModel).toHaveBeenCalledWith("acc-1", "gemini-3.1-flash-image");
+    expect(mockAccountService.applyFailure).toHaveBeenCalledTimes(1);
+    expect(mockAccountService.applyFailure).toHaveBeenCalledWith(
+      "acc-2",
+      expect.any(UpstreamError),
+      "gemini-3.1-flash-image",
+    );
+  });
 });

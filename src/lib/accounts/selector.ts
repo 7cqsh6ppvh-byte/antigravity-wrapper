@@ -1,7 +1,12 @@
+import type { ModelAccess } from "../../config/models.js";
 import { paceScore } from "./pacing.js";
 import type { AccountSnapshot, CooldownRow } from "./store.js";
 import { createStrategy } from "./strategies/registry.js";
-import type { EligibleCandidate, LoadBalanceStrategy } from "./strategies/types.js";
+import type {
+  EligibleCandidate,
+  LoadBalanceStrategy,
+  SelectionContext,
+} from "./strategies/types.js";
 
 /** Ranking used when no strategy is passed: what the pool did before strategies existed. */
 const DEFAULT_STRATEGY = createStrategy("pace-deficit");
@@ -115,15 +120,21 @@ export function isEligibleForFamily(
   return eligibleIgnoringCooldown(account, bucketIdPrefix, now);
 }
 
+/** Resolves whether an account can serve a runtime model (`"confirmed" | "unknown" | "denied"`). */
+export type ModelAccessResolver = (accountId: string, runtimeModel: string) => ModelAccess;
+
 /**
  * Orders the candidates for a request. Pure function: no network, no SQLite.
  *
  * Rules (spec §8, D2):
  *  1. only enabled, non-invalid accounts; an active cooldown benches the account for the
- *     family it names (`*` for the whole account), and only that family
+ *     family it names (`*` for the whole account), and only that family; when `modelAccess`
+ *     is provided, `"denied"` accounts are excluded
  *  2. accounts with a measured quota of 0 are discarded unless their resetAt <= now
- *  3. explicit priority comes before quota and pace
- *  4. within a priority level, ranking is the strategy's job (default `pace-deficit`:
+ *  3. when `modelAccess` is provided, `"confirmed"` accounts precede `"unknown"` accounts
+ *     before priority and strategy ranking within each partition
+ *  4. explicit priority comes before quota and pace within a partition
+ *  5. within a priority level, ranking is the strategy's job (default `pace-deficit`:
  *     known positive quota before unknown quota, unknown before expired zero, and the
  *     near-best pace scores within the tolerance band rotate by least recent use)
  */
@@ -133,8 +144,16 @@ export function order(
   now: number = Date.now(),
   strategy: LoadBalanceStrategy = DEFAULT_STRATEGY,
   inFlightByAccount?: ReadonlyMap<string, number>,
+  modelAccess?: ModelAccessResolver,
 ): AccountSnapshot[] {
-  return orderDecision(snapshot, runtimeModel, now, strategy, inFlightByAccount).accounts;
+  return orderDecision(
+    snapshot,
+    runtimeModel,
+    now,
+    strategy,
+    inFlightByAccount,
+    modelAccess,
+  ).accounts;
 }
 
 export interface OrderDecision {
@@ -150,7 +169,8 @@ export interface OrderDecision {
  * an active throttle: a 30 s wait the backend named may already be over, and offering the
  * caller an exhausted pool when a plausible account exists is the worse failure. A quota
  * wall is never relaxed — it does not care how politely the request retries — and neither
- * is an account that fails another rule (no project, disabled, zero quota).
+ * is an account that fails another rule (no project, disabled, zero quota, or `"denied"`
+ * model access).
  */
 export function orderDecision(
   snapshot: readonly AccountSnapshot[],
@@ -158,6 +178,7 @@ export function orderDecision(
   now: number = Date.now(),
   strategy: LoadBalanceStrategy = DEFAULT_STRATEGY,
   inFlightByAccount?: ReadonlyMap<string, number>,
+  modelAccess?: ModelAccessResolver,
 ): OrderDecision {
   const bucketIdPrefix = familyBucketPrefix(runtimeModel);
   const scoring = (account: AccountSnapshot): EligibleCandidate => ({
@@ -166,10 +187,15 @@ export function orderDecision(
     score: bucketIdPrefix === null ? null : paceScore(account, bucketIdPrefix, now),
   });
 
-  const normal = snapshot.filter((account) => isEligibleForFamily(account, bucketIdPrefix, now));
+  const normal = snapshot.filter(
+    (account) =>
+      isEligibleForFamily(account, bucketIdPrefix, now) &&
+      modelAccess?.(account.id, runtimeModel) !== "denied",
+  );
   let relaxed: readonly AccountSnapshot[] = [];
   if (normal.length === 0) {
     relaxed = snapshot.filter((account) => {
+      if (modelAccess?.(account.id, runtimeModel) === "denied") return false;
       if (!eligibleIgnoringCooldown(account, bucketIdPrefix, now)) return false;
       const benches = activeCooldowns(account, bucketIdPrefix, now);
       return benches.length > 0 && benches.every((row) => row.kind === "transient_rate_limit");
@@ -177,13 +203,34 @@ export function orderDecision(
   }
 
   const candidates = (relaxed.length > 0 ? relaxed : normal).map(scoring);
-  // Priority tiers are part of the strategy too (the registry wraps every strategy in the
-  // tiered one), so this stays a single delegation: eligibility here, ranking there.
-  const accounts = strategy.rank(candidates, {
+  const ctx: SelectionContext = {
     runtimeModel,
     bucketIdPrefix,
     now,
     inFlightByAccount,
-  });
-  return { accounts, relaxed: relaxed.length };
+  };
+
+  if (!modelAccess) {
+    // Priority tiers are part of the strategy too (the registry wraps every strategy in the
+    // tiered one), so this stays a single delegation: eligibility here, ranking there.
+    return { accounts: strategy.rank(candidates, ctx), relaxed: relaxed.length };
+  }
+
+  // Confirmed accounts precede unrefreshed ("unknown") accounts before priority/strategy
+  // ranking, and empty partitions are skipped so stateful strategies like RoundRobinStrategy
+  // advance their cursor once when only one group has survivors.
+  const confirmed: EligibleCandidate[] = [];
+  const unknown: EligibleCandidate[] = [];
+  for (const candidate of candidates) {
+    if (modelAccess(candidate.account.id, runtimeModel) === "unknown") {
+      unknown.push(candidate);
+    } else {
+      confirmed.push(candidate);
+    }
+  }
+  const rankedConfirmed =
+    confirmed.length > 0 ? strategy.rank(confirmed, { ...ctx, cursorScope: "confirmed" }) : [];
+  const rankedUnknown =
+    unknown.length > 0 ? strategy.rank(unknown, { ...ctx, cursorScope: "unknown" }) : [];
+  return { accounts: [...rankedConfirmed, ...rankedUnknown], relaxed: relaxed.length };
 }

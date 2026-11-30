@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
 import { AccountStore } from "../src/lib/accounts/store.js";
-import { applyCatalog, resetRegistryForTests } from "../src/config/models.js";
+import {
+  applyAccountCatalog,
+  applyCatalog,
+  denyModel,
+  resetRegistryForTests,
+  type CatalogEntry,
+} from "../src/config/models.js";
 import { CATALOG } from "./fixtures/catalog.js";
 
 let app: FastifyInstance;
@@ -188,6 +194,105 @@ describe("GET /v1/models", () => {
     // No catalog means no models: advertising a static fallback is what produced the
     // unanswerable ids in the first place.
     expect((response.json() as { data: unknown[] }).data).toEqual([]);
+  });
+});
+
+function makeCatalogEntry(id: string, displayName: string): CatalogEntry {
+  return {
+    id,
+    displayName,
+    maxTokens: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsThinking: true,
+    thinkingBudget: -1,
+  };
+}
+
+function seedAccount(id: string) {
+  return store.upsertAccount({
+    id,
+    email: `${id}@x.com`,
+    refreshToken: `r-${id}`,
+    accessToken: `tok-${id}`,
+    accessExpiresAt: Date.now() + 3_600_000,
+    projectId: "aicode-consumers",
+  });
+}
+
+describe("GET /v1/models per-account filtering", () => {
+  it("lists the union of active accounts and reacts immediately to disable, re-enable, and invalid status", async () => {
+    seedAccount("a1");
+    seedAccount("a2");
+    applyAccountCatalog("a1", [
+      makeCatalogEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+      makeCatalogEntry("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+    ]);
+    applyAccountCatalog("a2", [
+      makeCatalogEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+    ]);
+
+    const initial = await app.inject({ method: "GET", url: "/v1/models", headers: auth });
+    expect(initial.statusCode).toBe(200);
+    expect((initial.json().data as Array<{ id: string }>).map((m) => m.id).sort()).toEqual([
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+    ]);
+
+    // Disabling a1 drops its exclusive model immediately while keeping shared models.
+    const disableRes = await app.inject({
+      method: "PATCH",
+      url: "/admin/accounts/a1",
+      headers: auth,
+      payload: { enabled: false },
+    });
+    expect(disableRes.statusCode).toBe(200);
+
+    const disabledList = await app.inject({ method: "GET", url: "/v1/models", headers: auth });
+    expect((disabledList.json().data as Array<{ id: string }>).map((m) => m.id)).toEqual([
+      "gemini-4-hydrogen",
+    ]);
+
+    // Re-enabling a1 restores gemini-4-neon without re-fetching from upstream.
+    const enableRes = await app.inject({
+      method: "PATCH",
+      url: "/admin/accounts/a1",
+      headers: auth,
+      payload: { enabled: true },
+    });
+    expect(enableRes.statusCode).toBe(200);
+
+    const restoredList = await app.inject({ method: "GET", url: "/v1/models", headers: auth });
+    expect((restoredList.json().data as Array<{ id: string }>).map((m) => m.id).sort()).toEqual([
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+    ]);
+
+    // Marking a1 invalid also removes gemini-4-neon immediately.
+    store.setStatus("a1", "invalid", { statusKind: "auth", lastError: "revoked" });
+    const invalidList = await app.inject({ method: "GET", url: "/v1/models", headers: auth });
+    expect((invalidList.json().data as Array<{ id: string }>).map((m) => m.id)).toEqual([
+      "gemini-4-hydrogen",
+    ]);
+  });
+
+  it("removes a model from /v1/models when runtime-denied on the only active account offering it", async () => {
+    seedAccount("a1");
+    seedAccount("a2");
+    applyAccountCatalog("a1", [
+      makeCatalogEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+      makeCatalogEntry("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+    ]);
+    applyAccountCatalog("a2", [
+      makeCatalogEntry("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)"),
+    ]);
+
+    denyModel("a1", "gemini-4-neon-medium", Date.now() + 60_000);
+
+    const response = await app.inject({ method: "GET", url: "/v1/models", headers: auth });
+    expect(response.statusCode).toBe(200);
+    expect((response.json().data as Array<{ id: string }>).map((m) => m.id)).toEqual([
+      "gemini-4-hydrogen",
+    ]);
   });
 });
 

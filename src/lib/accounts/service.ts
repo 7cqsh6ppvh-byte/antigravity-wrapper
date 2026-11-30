@@ -1,5 +1,11 @@
-import { getLoadBalanceStrategy } from "../../config/index.js";
-import { applyCatalog } from "../../config/models.js";
+import { getLoadBalanceStrategy, getModelsTtlMs } from "../../config/index.js";
+import {
+  applyAccountCatalog,
+  clearDeniedModels as clearCatalogDenials,
+  denyModel as denyCatalogModel,
+  getModelAccess as getCatalogModelAccess,
+  type ModelAccess,
+} from "../../config/models.js";
 import { t } from "../../i18n/index.js";
 import {
   loadCodeAssistInfo,
@@ -18,7 +24,7 @@ import type { QuotaFetchStrategy } from "../antigravity/quota-strategies/types.j
 import { UpstreamError } from "../antigravity/errors.js";
 import { noopLogger, type Logger } from "../logger.js";
 import { cooldownDuration, cooldownPolicy } from "./cooldown-policy.js";
-import { familyBucketPrefix, orderDecision } from "./selector.js";
+import { familyBucketPrefix, orderDecision, summarizePrefix } from "./selector.js";
 import { createStrategy } from "./strategies/registry.js";
 import type { LoadBalanceStrategy } from "./strategies/types.js";
 import type { Account, AccountSnapshot, AccountStore } from "./store.js";
@@ -119,6 +125,8 @@ export class AccountService {
       // deliberately leaves `enabled` alone, so the release is explicit here — an account
       // parked by an operator or by a TOS block must not stay out of the pool afterwards.
       this.deps.store.setEnabled(id, true);
+      // Explicit onboarding recovery clears runtime denials alongside cooldowns.
+      this.clearDeniedModels(id);
       // Best-effort: the catalog read is a convenience, not a condition of onboarding.
       const entries = await fetchAvailableModels({
         accessToken,
@@ -126,7 +134,7 @@ export class AccountService {
         env: this.deps.env,
         fetchImpl: this.deps.fetchImpl,
       }).catch(() => []);
-      if (entries.length > 0) applyCatalog(entries);
+      if (entries.length > 0) applyAccountCatalog(id, entries);
       return outcome;
     }
 
@@ -148,6 +156,26 @@ export class AccountService {
     return outcome;
   }
 
+  getModelAccess(accountId: string, runtimeModel: string): ModelAccess {
+    return getCatalogModelAccess(accountId, runtimeModel, this.now());
+  }
+
+  /**
+   * Records a temporary runtime denial for `(accountId, runtimeModel)` lasting `MODELS_TTL_MS`,
+   * keeping failover from retrying an unentitled model on the same account.
+   */
+  denyModel(accountId: string, runtimeModel: string): void {
+    denyCatalogModel(accountId, runtimeModel, this.now() + getModelsTtlMs(this.deps.env));
+  }
+
+  /**
+   * Clears runtime denials for `accountId` on explicit operator/onboarding recovery.
+   * Automatic `refreshQuota` must never call this, or periodic refreshes would undo runtime 404 denials.
+   */
+  clearDeniedModels(accountId: string): void {
+    clearCatalogDenials(accountId);
+  }
+
   async orderFor(runtimeModel: string): Promise<AccountSnapshot[]> {
     const decision = orderDecision(
       this.deps.store.snapshot(),
@@ -155,6 +183,7 @@ export class AccountService {
       this.now(),
       this.strategy,
       this.inFlight,
+      (accountId, model) => this.getModelAccess(accountId, model),
     );
     // Relaxing a cooldown is a decision worth seeing: it explains why a "cooling" account
     // served when the pool had nothing else.
@@ -183,22 +212,71 @@ export class AccountService {
 
   /**
    * A one-line view of why the pool offered nothing: how many accounts are enabled and how
-   * many are benched, with the soonest moment any of them is eligible again. Lets a caller
-   * say "the pool is out of quota, it clears in ~X" instead of a generic "no account".
+   * many are benched, with the soonest moment any of them is eligible again. When
+   * `runtimeModel` is given, scopes capacity and waits to accounts not denied for that
+   * model, ignoring unrelated family cooldowns while counting future zero-quota resets.
    */
-  poolSummary(): { enabled: number; cooling: number; soonestCooldownUntil: number | null } {
+  poolSummary(
+    runtimeModel?: string,
+  ): { enabled: number; cooling: number; soonestCooldownUntil: number | null } {
     const now = this.now();
-    const accounts = this.deps.store.listAccounts();
-    // Read from the cooldown table, not from `status`: an account can now be cooling on
-    // one family while serving another, and the table is the only place that says which.
+    if (runtimeModel === undefined) {
+      const accounts = this.deps.store.listAccounts();
+      // Read from the cooldown table, not from `status`: an account can now be cooling on
+      // one family while serving another, and the table is the only place that says which.
+      const cooldowns = this.deps.store.cooldowns(now);
+      const enabled = accounts.filter((account) => account.enabled);
+      const untils = enabled.flatMap((account) =>
+        (cooldowns.get(account.id) ?? []).map((row) => row.until),
+      );
+      return {
+        enabled: enabled.length,
+        cooling: enabled.filter((account) => (cooldowns.get(account.id)?.length ?? 0) > 0).length,
+        soonestCooldownUntil: untils.length > 0 ? Math.min(...untils) : null,
+      };
+    }
+
+    const snapshot = this.deps.store.snapshot();
     const cooldowns = this.deps.store.cooldowns(now);
-    const enabled = accounts.filter((account) => account.enabled);
-    const untils = enabled.flatMap((account) =>
-      (cooldowns.get(account.id) ?? []).map((row) => row.until),
+    const capable = snapshot.filter(
+      (account) =>
+        account.enabled &&
+        account.status !== "invalid" &&
+        Boolean(account.projectId) &&
+        this.getModelAccess(account.id, runtimeModel) !== "denied",
     );
+    const prefix = familyBucketPrefix(runtimeModel);
+    let cooling = 0;
+    const untils: number[] = [];
+
+    for (const account of capable) {
+      const relevantCooldowns = (cooldowns.get(account.id) ?? []).filter(
+        (row) => row.scope === "*" || (prefix !== null && row.scope === prefix),
+      );
+      const futureZeroResets: number[] = [];
+      if (prefix !== null && summarizePrefix(account, prefix) === 0) {
+        for (const bucket of account.quota) {
+          if (
+            bucket.bucketId.startsWith(prefix) &&
+            bucket.remainingFraction === 0 &&
+            bucket.resetAt !== null &&
+            bucket.resetAt > now
+          ) {
+            futureZeroResets.push(bucket.resetAt);
+          }
+        }
+      }
+      const accountWaits = [...relevantCooldowns.map((row) => row.until), ...futureZeroResets];
+      if (accountWaits.length > 0) {
+        cooling += 1;
+        // An account remains ineligible until ALL of its active waits clear.
+        untils.push(Math.max(...accountWaits));
+      }
+    }
+
     return {
-      enabled: enabled.length,
-      cooling: enabled.filter((account) => (cooldowns.get(account.id)?.length ?? 0) > 0).length,
+      enabled: capable.length,
+      cooling,
       soonestCooldownUntil: untils.length > 0 ? Math.min(...untils) : null,
     };
   }
@@ -328,7 +406,7 @@ export class AccountService {
       }),
     ]);
     // Empty = failure or empty catalog: does not overwrite what is already usable.
-    if (catalog.entries.length > 0) applyCatalog(catalog.entries);
+    if (catalog.entries.length > 0) applyAccountCatalog(id, catalog.entries);
     // Written only when the read actually happened: a failed tier read leaves the
     // previous value in place rather than blanking a display (spec §13).
     if (info) {

@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { buildServer } from "../src/server.js";
-import { resetRegistryForTests } from "../src/config/models.js";
+import {
+  applyAccountCatalog,
+  denyModel,
+  getModelAccess,
+  getPublicModels,
+  resetRegistryForTests,
+} from "../src/config/models.js";
 import { AccountStore } from "../src/lib/accounts/store.js";
 import { TOS_VIOLATION_BODY } from "./fixtures/tos.js";
 
@@ -115,6 +121,61 @@ describe("POST /admin/accounts/:id/recheck", () => {
     expect(res.json().probe).toMatchObject({ ok: false, status: 403, kind: "account_blocked" });
     expect(res.json().account).toMatchObject({ status: "invalid", state: "invalid", statusKind: "tos_blocked" });
     expect(res.json().account.lastError).toContain("forms.gle");
+  });
+
+  it("clears prior denyModel exclusions when probe.ok is true", async () => {
+    seed();
+    applyAccountCatalog("a1", [
+      {
+        id: "gemini-3.8-flash-high",
+        displayName: "Gemini 3.8 Flash (High)",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    denyModel("a1", "gemini-3.8-flash-high", Date.now() + 60_000);
+    expect(getModelAccess("a1", "gemini-3.8-flash-high")).toBe("denied");
+
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response("data: {}\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
+    ) as unknown as typeof fetch;
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const res = await app.inject({ method: "POST", url: "/admin/accounts/a1/recheck", headers: auth });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().probe).toMatchObject({ ok: true, status: 200 });
+    expect(getModelAccess("a1", "gemini-3.8-flash-high")).toBe("confirmed");
+  });
+
+  it("leaves denyModel exclusions untouched when probe.ok is false", async () => {
+    seed();
+    applyAccountCatalog("a1", [
+      {
+        id: "gemini-3.8-flash-high",
+        displayName: "Gemini 3.8 Flash (High)",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    denyModel("a1", "gemini-3.8-flash-high", Date.now() + 60_000);
+    expect(getModelAccess("a1", "gemini-3.8-flash-high")).toBe("denied");
+
+    const fetchImpl = vi.fn(
+      async () => new Response(TOS_VIOLATION_BODY, { status: 403 }),
+    ) as unknown as typeof fetch;
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const res = await app.inject({ method: "POST", url: "/admin/accounts/a1/recheck", headers: auth });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json().probe).toMatchObject({ ok: false, status: 403 });
+    expect(getModelAccess("a1", "gemini-3.8-flash-high")).toBe("denied");
   });
 
   it("returns 404 for an account that does not exist", async () => {
@@ -727,6 +788,95 @@ describe("POST /admin/accounts/:id/refresh", () => {
     expect(res.json().error.message).toContain("/admin/accounts/a1/onboard");
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("clears prior denyModel exclusions for the refreshed account", async () => {
+    store.upsertAccount({
+      id: "a1",
+      email: "a1@x.com",
+      refreshToken: "r",
+      accessToken: "t",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "p",
+    });
+    applyAccountCatalog("a1", [
+      {
+        id: "gemini-3.8-flash-low",
+        displayName: "Gemini 3.8 Flash (Low)",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    denyModel("a1", "gemini-3.8-flash-low", Date.now() + 60_000);
+    expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("denied");
+
+    const fetchImpl = vi.fn(async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.includes("loadCodeAssist")) {
+        return new Response(
+          JSON.stringify({
+            cloudaicompanionProject: "p",
+            paidTier: { id: "free-tier", name: "Antigravity Starter Quota" },
+          }),
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          models: {
+            "gemini-3.8-flash-low": {
+              displayName: "Gemini 3.8 Flash (Low)",
+              maxTokens: 1_048_576,
+              maxOutputTokens: 65_536,
+              supportsThinking: true,
+              thinkingBudget: 1000,
+            },
+          },
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const res = await app.inject({ method: "POST", url: "/admin/accounts/a1/refresh", headers: auth });
+
+    expect(res.statusCode).toBe(200);
+    expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("confirmed");
+  });
+
+  it("preserves prior denyModel exclusions when refreshQuota fails", async () => {
+    store.upsertAccount({
+      id: "a1",
+      email: "a1@x.com",
+      refreshToken: "r",
+      accessToken: "expired",
+      accessExpiresAt: 0,
+      projectId: "p",
+    });
+    applyAccountCatalog("a1", [
+      {
+        id: "gemini-3.8-flash-low",
+        displayName: "Gemini 3.8 Flash (Low)",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    denyModel("a1", "gemini-3.8-flash-low", Date.now() + 60_000);
+    expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("denied");
+
+    const fetchImpl = vi.fn(
+      async () => new Response("upstream down", { status: 503 }),
+    ) as unknown as typeof fetch;
+
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+
+    const res = await app.inject({ method: "POST", url: "/admin/accounts/a1/refresh", headers: auth });
+
+    expect(res.statusCode).toBe(502);
+    expect(getModelAccess("a1", "gemini-3.8-flash-low")).toBe("denied");
+  });
 });
 
 describe("management", () => {
@@ -775,6 +925,49 @@ describe("management", () => {
   it("removes the account and returns 404 afterwards", async () => {
     expect((await app.inject({ method: "DELETE", url: "/admin/accounts/a1", headers: auth })).statusCode).toBe(200);
     expect((await app.inject({ method: "GET", url: "/admin/accounts/a1", headers: auth })).statusCode).toBe(404);
+  });
+
+  it("removes the deleted account's catalog and denials immediately", async () => {
+    store.upsertAccount({
+      id: "a2",
+      email: "a2@gmail.com",
+      refreshToken: "r2",
+      accessToken: "a2",
+      accessExpiresAt: Date.now() + 3_600_000,
+      projectId: "p2",
+    });
+    applyAccountCatalog("a1", [
+      {
+        id: "gemini-4-neon-medium",
+        displayName: "Gemini 4 Neon",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    applyAccountCatalog("a2", [
+      {
+        id: "gemini-4-hydrogen-medium",
+        displayName: "Gemini 4 Hydrogen",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 65_536,
+        supportsThinking: true,
+        thinkingBudget: 1000,
+      },
+    ]);
+    denyModel("a1", "gemini-4-neon-medium", Date.now() + 60_000);
+
+    expect(getPublicModels().map((m) => m.id)).toContain("gemini-4-neon");
+    expect(getPublicModels().map((m) => m.id)).toContain("gemini-4-hydrogen");
+    expect(getModelAccess("a1", "gemini-4-neon-medium")).toBe("denied");
+
+    const res = await app.inject({ method: "DELETE", url: "/admin/accounts/a1", headers: auth });
+    expect(res.statusCode).toBe(200);
+
+    expect(getPublicModels().map((m) => m.id)).not.toContain("gemini-4-neon");
+    expect(getPublicModels().map((m) => m.id)).toContain("gemini-4-hydrogen");
+    expect(getModelAccess("a1", "gemini-4-neon-medium")).toBe("unknown");
   });
 
   it("returns quota groups with percent, ISO reset and time remaining", async () => {

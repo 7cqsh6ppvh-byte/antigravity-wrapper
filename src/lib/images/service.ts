@@ -74,6 +74,13 @@ export class ImageService {
     }
   }
 
+  private denyModel(accountId: string): void {
+    const service = this.deps.accountService as unknown as Record<string, unknown>;
+    if (typeof service.denyModel === "function") {
+      (service.denyModel as (id: string, model: string) => void)(accountId, IMAGE_MODEL);
+    }
+  }
+
   private markUsed(accountId: string): void {
     const service = this.deps.accountService as unknown as Record<string, unknown>;
     if (typeof service.markUsed === "function") {
@@ -114,6 +121,7 @@ export class ImageService {
       retryAfterMs?: number | null;
       appealUrl?: string | null;
     }> = [];
+    let definitiveError: UpstreamError | null = null;
 
     for (const candidate of candidates.slice(0, getMaxFailoverAttempts(this.deps.env))) {
       if (options?.signal?.aborted) {
@@ -148,6 +156,14 @@ export class ImageService {
             throw error;
           }
 
+          if (isDefinitive(error.kind)) {
+            definitiveError ??= error;
+            // Only model/license refusals exclude the account; client payload errors do not.
+            if (error.kind === "model_not_found" || error.kind === "license") {
+              this.denyModel(candidate.id);
+            }
+          }
+
           // A verdict any account would repeat is not this account's, so it benches
           // nothing: cooling on it is what took three accounts out of the pool per request
           // on 2026-11-15. The loop still tries the next account, as the chat path does.
@@ -168,6 +184,11 @@ export class ImageService {
       } finally {
         releaseInFlight?.();
       }
+    }
+
+    const definitive = definitiveError;
+    if (definitive && failures.every((failure) => failure.kind === definitive.kind)) {
+      throw definitive;
     }
 
     throw new AllAccountsFailedError(failures);

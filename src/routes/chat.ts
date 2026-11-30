@@ -28,7 +28,7 @@ import {
   type Warning,
 } from "../lib/chat/diagnostics.js";
 import { buildResponseFormatConfig } from "../lib/chat/schema-sanitizer.js";
-import { getAccountService } from "../lib/runtime.js";
+import { getAccountService, getStore } from "../lib/runtime.js";
 import { extractStructuredGrounding } from "../lib/chat/grounding.js";
 import {
   buildChunk,
@@ -125,6 +125,7 @@ function mapTurnError(
   model: string,
   fallback: number,
   poolDetail: string,
+  allDenied = false,
 ): { status: number; body: { error: unknown } } {
   if (error instanceof UpstreamError && error.kind === "model_not_found") {
     return toOpenAIErrorBody(
@@ -169,6 +170,12 @@ function mapTurnError(
       { code: "accounts_blocked" },
     ) as { status: number; body: { error: unknown } };
   }
+  if (error instanceof AllAccountsFailedError && error.failures.length === 0 && allDenied) {
+    return toOpenAIErrorBody(new Error(t("chat.modelNotFound", { model })), 404) as {
+      status: number;
+      body: { error: unknown };
+    };
+  }
   if (error instanceof AllAccountsFailedError && (isPoolRateLimited(error.failures) || error.failures.length === 0)) {
     // The pool is drained by quota, or empty (every account in cooldown). A retryable
     // status kept the client re-issuing — measured at ~0.5s — so the loop never ended. A
@@ -183,7 +190,7 @@ function mapTurnError(
  * The message a drained or empty pool answers with, and that the request logs — the same
  * text in both places so the terminal explains the client's error without a second lookup.
  */
-function poolDetailMessage(model: string, soonestCooldownUntil: number | null): string {
+export function poolDetailMessage(model: string, soonestCooldownUntil: number | null): string {
   const reset = toResetPhrase(soonestCooldownUntil);
   return reset
     ? t("chat.poolEmpty", { model, reset })
@@ -268,7 +275,15 @@ export async function chatRoutes(
     }
     const effectiveMaxTokens = body.max_completion_tokens ?? body.max_tokens;
 
-    if (!getPublicModels().some((model) => model.id === body.model)) {
+    const store = deps.store ?? getStore(deps.env);
+    const activeIds = new Set(
+      store
+        .listAccounts()
+        .filter((account) => account.enabled && account.status !== "invalid")
+        .map((account) => account.id),
+    );
+
+    if (!getPublicModels(activeIds, requestStart).some((model) => model.id === body.model)) {
       log.warn({ model: body.model }, "model not in catalog");
       const mapped = toOpenAIErrorBody(new Error(t("chat.modelNotFound", { model: body.model })), 404);
       reply.status(404).send(mapped.body);
@@ -287,7 +302,7 @@ export async function chatRoutes(
       }
       throw error;
     }
-    const runtimeModel = resolveRuntimeModel(body.model, effort);
+    const runtimeModel = resolveRuntimeModel(body.model, effort, activeIds, requestStart);
 
     let contents;
     let systemInstruction: string;
@@ -367,6 +382,15 @@ export async function chatRoutes(
     const accounts = deps.store
       ? new AccountService({ store: deps.store, env: deps.env, fetchImpl: deps.fetchImpl, logger: log })
       : getAccountService(deps.env, log);
+    const allActiveDenied = (): boolean =>
+      activeIds.size > 0 &&
+      [...activeIds].every((id) => accounts.getModelAccess(id, runtimeModel) === "denied");
+    if (allActiveDenied()) {
+      log.warn({ model: body.model, runtimeModel }, "model denied across active pool");
+      const mapped = toOpenAIErrorBody(new Error(t("chat.modelNotFound", { model: body.model })), 404);
+      reply.status(404).send(mapped.body);
+      return;
+    }
     // One registry per server: a conversation must keep its cascade id and its account
     // across requests, and this handler builds a runner per request.
     const runner = new TurnRunner({
@@ -432,8 +456,17 @@ export async function chatRoutes(
           }
           return;
         }
-        const poolDetail = poolDetailMessage(body.model, accounts.poolSummary().soonestCooldownUntil);
-        const mapped = mapTurnError(error, body.model, error instanceof AllAccountsFailedError ? 503 : 502, poolDetail);
+        const poolDetail = poolDetailMessage(
+          body.model,
+          accounts.poolSummary(runtimeModel).soonestCooldownUntil,
+        );
+        const mapped = mapTurnError(
+          error,
+          body.model,
+          error instanceof AllAccountsFailedError ? 503 : 502,
+          poolDetail,
+          error instanceof AllAccountsFailedError && error.failures.length === 0 && allActiveDenied(),
+        );
         log.warn(
           {
             model: body.model,
@@ -599,8 +632,17 @@ export async function chatRoutes(
         );
         return;
       }
-      const poolDetail = poolDetailMessage(body.model, accounts.poolSummary().soonestCooldownUntil);
-      const mapped = mapTurnError(error, body.model, error instanceof AllAccountsFailedError ? 503 : 502, poolDetail);
+      const poolDetail = poolDetailMessage(
+        body.model,
+        accounts.poolSummary(runtimeModel).soonestCooldownUntil,
+      );
+      const mapped = mapTurnError(
+        error,
+        body.model,
+        error instanceof AllAccountsFailedError ? 503 : 502,
+        poolDetail,
+        error instanceof AllAccountsFailedError && error.failures.length === 0 && allActiveDenied(),
+      );
       log.warn(
         {
           model: body.model,
