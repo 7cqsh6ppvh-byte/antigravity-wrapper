@@ -85,4 +85,40 @@ describe("ConversationRegistry", () => {
     found.state(third);
     expect(found.size()).toBe(2);
   });
+
+  it("distinguishes conversations whose first user turn carries different inlineData images", () => {
+    const found = registry();
+    const imgA = found.key(
+      [{ role: "user", parts: [{ text: "Describe" }, { inlineData: { mimeType: "image/png", data: "AAAA" } }] }],
+      "system",
+    );
+    const imgB = found.key(
+      [{ role: "user", parts: [{ text: "Describe" }, { inlineData: { mimeType: "image/png", data: "BBBB" } }] }],
+      "system",
+    );
+    const imgWebp = found.key(
+      [{ role: "user", parts: [{ text: "Describe" }, { inlineData: { mimeType: "image/webp", data: "AAAA" } }] }],
+      "system",
+    );
+    const onlyA = found.key(
+      [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "AAAA" } }] }],
+      "system",
+    );
+    const onlyB = found.key(
+      [{ role: "user", parts: [{ inlineData: { mimeType: "image/png", data: "BBBB" } }] }],
+      "system",
+    );
+    const imgALaterTurn = found.key(
+      [
+        { role: "user", parts: [{ text: "Describe" }, { inlineData: { mimeType: "image/png", data: "AAAA" } }] },
+        { role: "model", parts: [{ text: "It is a cat." }] },
+      ],
+      "system",
+    );
+
+    expect(imgA).not.toBe(imgB);
+    expect(imgA).not.toBe(imgWebp);
+    expect(onlyA).not.toBe(onlyB);
+    expect(imgALaterTurn).toBe(imgA);
+  });
 });

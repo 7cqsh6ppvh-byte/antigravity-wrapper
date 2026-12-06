@@ -321,6 +321,43 @@ describe("getThinkingConfig", () => {
     });
   });
 
+  it("maps reasoning_effort to thinkingLevel for degree-2 models without a positive thinkingBudget", () => {
+    applyCatalog([
+      {
+        id: "gemini-4-hydrogen-sonar",
+        displayName: "Gemini 4 Hydrogen Sonar",
+        maxTokens: 1_048_576,
+        maxOutputTokens: 262_144,
+        supportsThinking: true,
+        thinkingBudget: null,
+      },
+    ]);
+    expect(getThinkingConfig("gemini-4-hydrogen-sonar", "minimal")).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "MINIMAL",
+    });
+    expect(getThinkingConfig("gemini-4-hydrogen-sonar", "low")).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "LOW",
+    });
+    expect(getThinkingConfig("gemini-4-hydrogen-sonar", "medium")).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "MEDIUM",
+    });
+    expect(getThinkingConfig("gemini-4-hydrogen-sonar", "high")).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "HIGH",
+    });
+    // getSupportedEfforts(gemini-4-hydrogen-sonar) is ["low", "medium", "high"], so xhigh caps to HIGH.
+    expect(getThinkingConfig("gemini-4-hydrogen-sonar", "xhigh")).toEqual({
+      includeThoughts: true,
+      thinkingLevel: "HIGH",
+    });
+    expect(getThinkingConfig("gemini-4-hydrogen-sonar", "off")).toEqual({
+      includeThoughts: false,
+    });
+  });
+
   it("reports no thinking for a model the catalog says cannot think", () => {
     applyCatalog([{ id: "gemini-9.9-flash-low", displayName: null, maxTokens: 100, maxOutputTokens: 50, supportsThinking: false, thinkingBudget: null }]);
     expect(getThinkingConfig("gemini-9.9-flash-low", "high")).toEqual({ includeThoughts: false });

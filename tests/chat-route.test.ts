@@ -738,7 +738,7 @@ describe("the stream flush patience", () => {
       choices: Array<{ delta: { role?: string; content?: string } }>;
     };
     // The OpenAI shape: the leading delta announces the role.
-    expect(parsed.choices[0]?.delta).toEqual({ role: "assistant", content: "" });
+    expect(parsed.choices[0]?.delta).toEqual({ role: "assistant" });
     // Restore: end the hanging response so afterEach can close the app.
     await response.body!.cancel().catch(() => undefined);
     app.server.closeAllConnections();
@@ -775,7 +775,7 @@ describe("the stream flush patience", () => {
     const parsed = JSON.parse(new TextDecoder().decode(firstFrame).replace(/^data: /, "").trim()) as {
       choices: Array<{ delta: { role?: string; content?: string } }>;
     };
-    expect(parsed.choices[0]?.delta).toEqual({ role: "assistant", content: "" });
+    expect(parsed.choices[0]?.delta).toEqual({ role: "assistant" });
     await response.body!.cancel().catch(() => undefined);
     app.server.closeAllConnections();
   });
@@ -1860,6 +1860,89 @@ describe("per-account model access on POST /v1/chat/completions", () => {
     expect(response.statusCode).toBe(400);
     expect(response.json().error.message).toMatch(/~2h/i);
     expect(response.json().error.message).not.toMatch(/~now|~30s/i);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
+describe("vision image_url / input_image support", () => {
+  it("forwards base64 data URI images as inlineData parts to the upstream envelope", async () => {
+    const capture = fetchCapture();
+    app = buildServer("test-key", { store, env: ENV, fetchImpl: capture.fetchImpl, logger: false });
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-3.8-flash",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Describe this" },
+              { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", detail: "high" } },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(200);
+    const envelope = capture.envelope();
+    const parts = ((envelope?.request as any)?.contents?.[0]?.parts ?? []) as unknown[];
+    expect(parts).toEqual([
+      { text: "Describe this" },
+      { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+    ]);
+    expect(response.json().warnings).toContainEqual(
+      expect.objectContaining({ field: "messages[0].content[1].image_url.detail" }),
+    );
+  });
+
+  it("rejects external http(s) image_url with 400 without calling upstream", async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-3.8-flash",
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: "https://example.com/cat.png" } }],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.type).toBe("invalid_request_error");
+    expect(response.json().error.message).toMatch(/External image URLs are not supported/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid image data URI with 400 without calling upstream", async () => {
+    const fetchImpl = vi.fn() as unknown as typeof fetch;
+    app = buildServer("test-key", { store, env: ENV, fetchImpl, logger: false });
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/chat/completions",
+      headers: auth,
+      payload: {
+        model: "gemini-3.8-flash",
+        messages: [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: "data:image/png;base64," } }],
+          },
+        ],
+      },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error.type).toBe("invalid_request_error");
+    expect(response.json().error.message).toMatch(/Invalid image data URI/);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

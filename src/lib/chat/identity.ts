@@ -41,13 +41,19 @@ export class ConversationRegistry {
    */
   key(contents: readonly GeminiContent[], systemInstruction: string): string {
     const firstUser = contents.find((content) => content.role === "user") ?? contents[0];
-    const text = (firstUser?.parts ?? [])
-      .map((part) => ("text" in part && typeof part.text === "string" ? part.text : ""))
+    const fingerprint = (firstUser?.parts ?? [])
+      .map((part) => {
+        if ("text" in part && typeof part.text === "string") return part.text;
+        if ("inlineData" in part && part.inlineData) {
+          return `inlineData:${part.inlineData.mimeType}:${part.inlineData.data}`;
+        }
+        return "";
+      })
       .join("\n");
     return createHash("sha256")
       .update(systemInstruction)
       .update("\u0000")
-      .update(text)
+      .update(fingerprint)
       .digest("hex")
       .slice(0, 32);
   }

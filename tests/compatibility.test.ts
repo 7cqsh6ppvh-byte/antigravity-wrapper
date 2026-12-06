@@ -215,4 +215,44 @@ describe("applyCompatibility — content scope", () => {
       { ruleId: MASK_RULE.id, chars: MASK_LITERAL.length, applied: false, skipped: "log-only" },
     ]);
   });
+
+  it("preserves inlineData parts untouched during system relocation and content masking", () => {
+    const imagePart = { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } };
+    const withText = applyCompatibility(
+      {
+        systemInstruction: `catalog: ${LITERAL}`,
+        contents: [
+          {
+            role: "user" as const,
+            parts: [imagePart, { text: `read: ${MASK_LITERAL}` }],
+          },
+        ],
+      },
+      "on",
+    );
+
+    expect(withText.input.systemInstruction).toBe("");
+    expect(withText.input.contents[0]?.parts[0]).toEqual(imagePart);
+    expect((withText.input.contents[0]?.parts[1] as { text: string }).text).toContain("<system-instructions>");
+    expect((withText.input.contents[0]?.parts[1] as { text: string }).text).toContain(MASK_REPLACEMENT);
+    expect((withText.input.contents[0]?.parts[1] as { text: string }).text).not.toContain(MASK_LITERAL);
+
+    const imageOnly = applyCompatibility(
+      {
+        systemInstruction: `catalog: ${LITERAL}`,
+        contents: [
+          {
+            role: "user" as const,
+            parts: [imagePart],
+          },
+        ],
+      },
+      "on",
+    );
+
+    expect(imageOnly.input.systemInstruction).toBe("");
+    expect(imageOnly.input.contents[0]?.parts).toHaveLength(2);
+    expect((imageOnly.input.contents[0]?.parts[0] as { text: string }).text).toContain("<system-instructions>");
+    expect(imageOnly.input.contents[0]?.parts[1]).toEqual(imagePart);
+  });
 });

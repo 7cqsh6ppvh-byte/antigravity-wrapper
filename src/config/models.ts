@@ -164,7 +164,7 @@ let deniedModels = new Map<string, Map<string, number>>();
 let allModels = new Map<string, CatalogModel>();
 
 /** Derived index across all discovered variants, keyed by `runtimeId`. */
-let allVariantsIndex = new Map<string, CatalogVariant>();
+let allVariantsIndex = new Map<string, { model: CatalogModel; variant: CatalogVariant }>();
 
 /**
  * Pure helper folding raw catalog entries into public `CatalogModel` groups.
@@ -225,10 +225,10 @@ function rebuildAllModels(): void {
     allEntries.push(...entries);
   }
   allModels = buildModels(allEntries);
-  const variantsIndex = new Map<string, CatalogVariant>();
+  const variantsIndex = new Map<string, { model: CatalogModel; variant: CatalogVariant }>();
   for (const model of allModels.values()) {
     for (const variant of model.variants) {
-      variantsIndex.set(variant.runtimeId, variant);
+      variantsIndex.set(variant.runtimeId, { model, variant });
     }
   }
   allVariantsIndex = variantsIndex;
@@ -363,7 +363,9 @@ export function getPublicModels(
   );
 }
 
-function findVariant(runtimeId: string): CatalogVariant | undefined {
+function findModelAndVariant(
+  runtimeId: string,
+): { model: CatalogModel; variant: CatalogVariant } | undefined {
   return allVariantsIndex.get(runtimeId);
 }
 
@@ -433,33 +435,50 @@ const LEVEL_BY_DEGREE: Record<number, ThinkingLevel> = {
   5: "XHIGH",
 };
 
+const LEVEL_BY_EFFORT: Record<Exclude<ReasoningEffort, "off">, ThinkingLevel> = {
+  minimal: "MINIMAL",
+  low: "LOW",
+  medium: "MEDIUM",
+  high: "HIGH",
+  xhigh: "XHIGH",
+};
+
 export interface ThinkingConfig {
   includeThoughts: boolean;
   thinkingLevel?: ThinkingLevel;
-  /** Only for a variant whose degree has no level mapping, and for the off switch. */
+  /** Only for legacy degree-2 variants with an explicit positive catalog budget. */
   thinkingBudget?: number;
 }
 
 /** The catalog's own thinking setting, with `off` still forcing thinking away. */
 export function getThinkingConfig(runtimeId: string, effort: ReasoningEffort): ThinkingConfig {
   if (effort === "off") return { includeThoughts: false };
-  const variant = findVariant(runtimeId);
-  if (!variant || !variant.supportsThinking) return { includeThoughts: false };
+  const match = findModelAndVariant(runtimeId);
+  if (!match || !match.variant.supportsThinking) return { includeThoughts: false };
+  const { model, variant } = match;
   const level = LEVEL_BY_DEGREE[variant.degree];
-  return level === undefined
-    ? { includeThoughts: true, thinkingBudget: variant.thinkingBudget }
-    : { includeThoughts: true, thinkingLevel: level };
+  if (level !== undefined) {
+    return { includeThoughts: true, thinkingLevel: level };
+  }
+  if (variant.thinkingBudget > 0) {
+    return { includeThoughts: true, thinkingBudget: variant.thinkingBudget };
+  }
+  let effortLevel = LEVEL_BY_EFFORT[effort];
+  if (effort === "xhigh" && !getSupportedEfforts(model)?.includes("xhigh")) {
+    effortLevel = "HIGH";
+  }
+  return { includeThoughts: true, thinkingLevel: effortLevel };
 }
 
 /** The backend's model enum for a runtime id, as `labels.model_enum` expects it. */
 export function getModelEnum(runtimeId: string): string | null {
-  return findVariant(runtimeId)?.backendEnum ?? null;
+  return findModelAndVariant(runtimeId)?.variant.backendEnum ?? null;
 }
 
 export function getMaxOutputTokens(runtimeId: string): number {
-  const variant = findVariant(runtimeId);
-  if (!variant || variant.maxOutputTokens <= 0) return FALLBACK_MAX_OUTPUT_TOKENS;
-  return variant.maxOutputTokens;
+  const match = findModelAndVariant(runtimeId);
+  if (!match || match.variant.maxOutputTokens <= 0) return FALLBACK_MAX_OUTPUT_TOKENS;
+  return match.variant.maxOutputTokens;
 }
 
 /**
@@ -499,5 +518,5 @@ export function resetRegistryForTests(): void {
   accountCatalogs = new Map<string, CatalogEntry[]>();
   deniedModels = new Map<string, Map<string, number>>();
   allModels = new Map<string, CatalogModel>();
-  allVariantsIndex = new Map<string, CatalogVariant>();
+  allVariantsIndex = new Map<string, { model: CatalogModel; variant: CatalogVariant }>();
 }

@@ -517,14 +517,14 @@ export async function chatRoutes(
     if (patienceMs === 0) {
       flushHead();
       roleSent = true;
-      reply.raw.write(sseEvent(buildChunk(id, body.model, created, { role: "assistant", content: "" }, null)));
+      reply.raw.write(sseEvent(buildChunk(id, body.model, created, { role: "assistant" }, null)));
     } else {
       patienceTimer = setTimeout(() => {
         patienceTimer = null;
         if (disconnect.signal.aborted) return;
         flushHead();
         roleSent = true;
-        reply.raw.write(sseEvent(buildChunk(id, body.model, created, { role: "assistant", content: "" }, null)));
+        reply.raw.write(sseEvent(buildChunk(id, body.model, created, { role: "assistant" }, null)));
       }, patienceMs);
     }
 

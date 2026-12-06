@@ -73,6 +73,10 @@ const enUS = {
   "chat.poolAllBlockedNoAppeal":
     "All {accounts} account(s) in the pool are blocked upstream for a Terms of Service violation (403 TOS_VIOLATION). Register a new account under /admin/accounts.",
   "chat.messagesEmpty": "toContents expects a non-empty list of messages",
+  "chat.externalImageUrlUnsupported":
+    "External image URLs are not supported ({field}); provide a base64 data URI (data:image/...;base64,...)",
+  "chat.invalidImageDataUri":
+    "Invalid image data URI ({field}); expected data:image/<type>;base64,<data>",
   "chat.accountWithoutProjectId": "account has no projectId",
   "chat.streamWithoutFinishReason": "stream ended without finishReason",
   "chat.clientDisconnected": "client disconnected",
@@ -109,6 +113,7 @@ const enUS = {
   "warn.ignoredField": "Field '{field}' is not supported upstream and was ignored",
   "warn.unrecognizedField": "Field '{field}' is not recognized and was ignored",
   "warn.droppedMedia": "Media block '{type}' is not supported and was omitted",
+  "warn.ignoredImageDetail": "Field '{field}' ('{detail}') is not supported upstream and was ignored",
   "warn.invalidToolArgs": "Tool call arguments were not valid JSON and were sent empty",
   "warn.droppedSchemaKeywords": "Unsupported schema keywords were dropped: {keywords}",
   "warn.unverifiedStop":

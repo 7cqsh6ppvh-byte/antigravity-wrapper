@@ -172,18 +172,162 @@ describe("toContents", () => {
     expect(() => toContents([])).toThrow(/non-empty/i);
   });
 
-  it("records diagnostic warning when image or audio content blocks are dropped", () => {
+  it("records diagnostic warning when unsupported media content blocks are dropped", () => {
     const result = toContents([
       {
         role: "user",
         content: [
           { type: "text", text: "What is this?" },
-          { type: "image_url", image_url: { url: "http://example.com/a.png" } } as any,
+          { type: "input_audio", input_audio: { data: "AAAA", format: "wav" } } as any,
         ],
       },
     ]);
     expect(result.diagnostics).toContainEqual(
-      expect.objectContaining({ field: "messages[0].content[1].image_url" })
+      expect.objectContaining({ field: "messages[0].content[1].input_audio" })
+    );
+  });
+
+  it("converts image_url and input_image base64 data URIs in user turns to inlineData parts", () => {
+    const out = toContents([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is in these images?" },
+          { type: "image_url", image_url: { url: "data:image/PNG;base64,iVBORw0KGgo=" } },
+          { type: "image_url", image_url: "data:image/jpeg;base64,/9j/4AAQ" } as any,
+          { type: "input_image", image_url: "data:image/webp;base64,UklGRg==" } as any,
+          { type: "input_image", url: "data:image/gif;base64,R0lGODlh" } as any,
+        ],
+      },
+    ]);
+
+    expect(out.diagnostics).toEqual([]);
+    expect(out.contents).toEqual([
+      {
+        role: "user",
+        parts: [
+          { text: "What is in these images?" },
+          { inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } },
+          { inlineData: { mimeType: "image/jpeg", data: "/9j/4AAQ" } },
+          { inlineData: { mimeType: "image/webp", data: "UklGRg==" } },
+          { inlineData: { mimeType: "image/gif", data: "R0lGODlh" } },
+        ],
+      },
+    ]);
+  });
+
+  it("preserves a user turn that contains only an image and no text", () => {
+    const out = toContents([
+      {
+        role: "user",
+        content: [{ type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }],
+      },
+    ]);
+
+    expect(out.diagnostics).toEqual([]);
+    expect(out.contents).toEqual([
+      {
+        role: "user",
+        parts: [{ inlineData: { mimeType: "image/png", data: "iVBORw0KGgo=" } }],
+      },
+    ]);
+  });
+
+  it("accepts input_text without emitting droppedMedia warnings", () => {
+    const out = toContents([
+      { role: "system", content: [{ type: "input_text", text: "Be concise." }] as any },
+      { role: "user", content: [{ type: "input_text", text: "Hello" }] as any },
+    ]);
+
+    expect(out.systemInstruction).toBe("Be concise.");
+    expect(out.contents).toEqual([{ role: "user", parts: [{ text: "Hello" }] }]);
+    expect(out.diagnostics).toEqual([]);
+  });
+
+  it("ignores image detail='auto' silently and warns on non-auto detail", () => {
+    const out = toContents([
+      {
+        role: "user",
+        content: [
+          { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", detail: "auto" } },
+          { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=", detail: "high" } },
+          { type: "input_image", url: "data:image/png;base64,iVBORw0KGgo=", detail: "low" } as any,
+        ],
+      },
+    ]);
+
+    expect(out.contents[0]?.parts).toHaveLength(3);
+    expect(out.diagnostics).toHaveLength(2);
+    expect(out.diagnostics[0]).toMatchObject({
+      field: "messages[0].content[1].image_url.detail",
+    });
+    expect(out.diagnostics[1]).toMatchObject({
+      field: "messages[0].content[2].detail",
+    });
+  });
+
+  it("rejects external http(s) image URLs with an explicit error", () => {
+    expect(() =>
+      toContents([
+        {
+          role: "user",
+          content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }],
+        },
+      ]),
+    ).toThrow(/External image URLs are not supported/);
+
+    expect(() =>
+      toContents([
+        {
+          role: "user",
+          content: [{ type: "input_image", url: "http://example.com/a.png" } as any],
+        },
+      ]),
+    ).toThrow(/External image URLs are not supported/);
+  });
+
+  it("rejects invalid or empty image data URIs", () => {
+    for (const badUrl of [
+      "",
+      "data:image/png;base64,",
+      "data:image/png;base64,   ",
+      "data:image/png;base64,==",
+      "data:image/png;base64,not!valid*base64",
+      "data:text/plain;base64,SGVsbG8=",
+      "data:image/png,raw",
+      "ftp://example.com/a.png",
+    ]) {
+      expect(() =>
+        toContents([
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: badUrl } }],
+          },
+        ]),
+      ).toThrow(/Invalid image data URI/);
+    }
+
+    expect(() =>
+      toContents([
+        {
+          role: "user",
+          content: [{ type: "image_url", image_url: {} } as any],
+        },
+      ]),
+    ).toThrow(/Invalid image data URI/);
+  });
+
+  it("still emits droppedMedia for image_url in non-user turns", () => {
+    const out = toContents([
+      {
+        role: "assistant",
+        content: [{ type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }],
+      },
+    ]);
+
+    expect(out.contents).toEqual([]);
+    expect(out.diagnostics).toContainEqual(
+      expect.objectContaining({ field: "messages[0].content[0].image_url" }),
     );
   });
 
